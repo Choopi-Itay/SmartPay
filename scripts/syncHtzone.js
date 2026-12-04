@@ -1,12 +1,9 @@
 ﻿// scripts/syncHtzone.js
 // סנכרון קטלוג הייטקזון (htzone.co.il) דרך שרת ה-MCP הרשמי (קריאה בלבד, ללא התחברות).
-// ה-endpoint מפורסם ב: https://www.htzone.co.il/.well-known/mcp/server-card.json
-// הערה: לא משתמשים ב-/api/ (חסום ב-robots.txt) ולא מחקים התחברות.
 require('dotenv').config();
 const { createClient } = require('@supabase/supabase-js');
 
 const SUPABASE_URL = process.env.SUPABASE_URL || process.env.EXPO_PUBLIC_SUPABASE_URL;
-// בכוונה בלי fallback ל-anon key: סקריפט שכותב ומכבה רשומות חייב service role.
 const SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 
 const DRY_RUN = String(process.env.HTZ_DRY_RUN || 'false').toLowerCase() === 'true';
@@ -31,7 +28,6 @@ const MAX_RETRIES = Math.max(0, Number(process.env.HTZ_MAX_RETRIES || 3));
 const MAX_PAGES = Math.min(50, Math.max(1, Number(process.env.HTZ_MAX_PAGES || 50)));
 const MAX_CATEGORIES = Math.max(1, Number(process.env.HTZ_MAX_CATEGORIES || 300));
 const INCLUDE_TOP_CATEGORIES = String(process.env.HTZ_INCLUDE_TOP || 'false').toLowerCase() === 'true';
-// הגנה מכיבוי המוני: לא מכבים אם נמצאו פחות מ-X% מהרשומות הפעילות הקיימות
 const MIN_KEEP_RATIO = Math.min(1, Math.max(0, Number(process.env.HTZ_MIN_KEEP_RATIO || 0.7)));
 
 function sleep(ms) {
@@ -95,9 +91,7 @@ function parseSse(text) {
     if (!data) continue;
     try {
       messages.push(JSON.parse(data));
-    } catch {
-      // מתעלמים מאירועים שאינם JSON
-    }
+    } catch {}
   }
   return messages;
 }
@@ -282,14 +276,16 @@ function normalizeProduct(p, category) {
   const brand = cleanText(brandRaw);
   const priceNum = p?.price === null || p?.price === undefined || p?.price === '' ? NaN : Number(p.price);
   const hasPrice = Number.isFinite(priceNum) && priceNum > 0;
-  const priceNote = cleanText(p?.price_note ?? p?.priceNote ?? '');
+  const rawPriceNote = cleanText(p?.price_note ?? p?.priceNote ?? '');
+  const isMembersOnly = /members-only|sign in at/i.test(rawPriceNote);
+  const priceNote = isMembersOnly ? 'המחיר מוצג לחברי מועדון מחוברים באתר בלבד' : rawPriceNote;
   const rating = Number(p?.rating);
 
   const descParts = [];
   if (hasPrice) {
     descParts.push(`מחיר: ${priceNum} ₪`);
   } else {
-    descParts.push(priceNote || 'המחיר מוצג לחברי מועדון בלבד');
+    descParts.push(priceNote || 'המחיר מוצג לחברי מועדון מחוברים באתר בלבד');
   }
   if (Number.isFinite(rating) && rating > 0) descParts.push(`דירוג: ${rating}`);
 
@@ -298,6 +294,7 @@ function normalizeProduct(p, category) {
   const keywords = [...new Set([categoryLabel, category.parentName, brand, title].map(cleanText).filter(Boolean))].join(' | ');
 
   return {
+    _has_public_price: hasPrice,
     external_id: `htzone_prod_${id}`,
     club_source: CLUB_SOURCE,
     benefit_type: 'catalog',
@@ -306,10 +303,31 @@ function normalizeProduct(p, category) {
     supplier_name: brand || 'הייטקזון',
     short_description: shortDesc || null,
     description: descParts.join(' | ') || null,
-    terms_of_use: hasPrice ? null : priceNote || 'מחיר לחברי מועדון בלבד',
+    terms_of_use: hasPrice ? null : priceNote || 'המחיר מוצג לחברי מועדון מחוברים באתר בלבד',
     search_keywords: keywords || null,
     url: toAbsoluteUrl(p?.url ?? p?.link, id),
   };
+}
+
+async function fetchAuthEnrichedMap() {
+  const PAGE = 1000;
+  const map = new Map();
+  for (let from = 0; ; from += PAGE) {
+    const { data, error } = await supabase
+      .from('club_benefits')
+      .select('external_id, description, terms_of_use')
+      .eq('club_source', CLUB_SOURCE)
+      .like('description', '%מחיר:%')
+      .range(from, from + PAGE - 1);
+    if (error) {
+      console.warn('⚠️ אזהרה בטעינת מחירים קיימים:', error.message);
+      return map;
+    }
+    if (!data || data.length === 0) break;
+    for (const r of data) map.set(r.external_id, r);
+    if (data.length < PAGE) break;
+  }
+  return map;
 }
 
 async function fetchAllActiveExternalIds() {
@@ -335,7 +353,6 @@ async function deactivateStale(seenIds, hasErrors) {
     console.warn('⚠️ דילוג על כיבוי רשומות ישנות: היו שגיאות בשליפה.');
     return 0;
   }
-
   let existing;
   try {
     existing = await fetchAllActiveExternalIds();
@@ -349,7 +366,7 @@ async function deactivateStale(seenIds, hasErrors) {
     console.warn(
       `⚠️ דילוג על כיבוי: נמצאו ${seenIds.size} רשומות לעומת ${existing.length} פעילות קיימות (סף ${Math.round(
         MIN_KEEP_RATIO * 100
-      )}%). בדוק אם ה-MCP החזיר תוצאות חלקיות.`
+      )}%).`
     );
     return 0;
   }
@@ -372,7 +389,7 @@ async function deactivateStale(seenIds, hasErrors) {
 }
 
 async function syncHtzone() {
-  console.log(`🚀 מתחיל סנכרון הייטקזון (htzone) | ${DRY_RUN ? 'DRY RUN (בלי כתיבה ל-DB)' : 'כתיבה ל-DB'}`);
+  console.log(`🚀 מתחיל סנכרון הייטקזון (htzone) | ${DRY_RUN ? 'DRY RUN' : 'כתיבה ל-DB'}`);
 
   const init = await initMcp();
   console.log(`✅ חיבור ל-MCP: ${init?.serverInfo?.name || 'htzone'} v${init?.serverInfo?.version || '?'}`);
@@ -380,14 +397,11 @@ async function syncHtzone() {
   const categoriesRaw = await callTool('list_categories');
   debugLog('list_categories (גולמי)', categoriesRaw);
   const categories = flattenCategories(categoriesRaw).slice(0, MAX_CATEGORIES);
-  if (categories.length === 0) {
-    throw new Error('לא נמצאו קטגוריות. הרץ עם HTZ_DEBUG=true ובדוק את מבנה התשובה של list_categories.');
-  }
+  if (categories.length === 0) throw new Error('לא נמצאו קטגוריות.');
   console.log(`📂 נמצאו ${categories.length} קטגוריות לסריקה`);
 
   const rowsById = new Map();
   let hasErrors = false;
-  let firstProductLogged = false;
 
   for (const category of categories) {
     let added = 0;
@@ -396,11 +410,6 @@ async function syncHtzone() {
         const data = await callTool('list_category_products', { category_id: Number(category.id), page });
         const products = findArray(data, ['products', 'items', 'results', 'data']);
         if (products.length === 0) break;
-
-        if (DEBUG && !firstProductLogged) {
-          firstProductLogged = true;
-          debugLog('מוצר ראשון (גולמי)', products[0]);
-        }
 
         let newInPage = 0;
         for (const p of products) {
@@ -422,17 +431,33 @@ async function syncHtzone() {
     if (FETCH_DELAY_MS > 0) await sleep(FETCH_DELAY_MS);
   }
 
-  const rows = [...rowsById.values()];
-  const activeCount = rows.filter((r) => r.is_active).length;
-  console.log(`📊 סיכום שליפה: ${rows.length} מוצרים (${activeCount} פעילים), שגיאות: ${hasErrors ? 'כן' : 'לא'}`);
-
-  if (rows.length === 0) throw new Error('לא נמצאו מוצרים תקינים לסנכרון עבור htzone');
+  const rawRows = [...rowsById.values()];
+  if (rawRows.length === 0) throw new Error('לא נמצאו מוצרים תקינים לסנכרון עבור htzone');
 
   if (DRY_RUN) {
-    console.log('🧪 DRY RUN: דוגמה ל-3 שורות ראשונות:');
-    console.log(JSON.stringify(rows.slice(0, 3), null, 2));
+    console.log('🧪 DRY RUN:', JSON.stringify(rawRows.slice(0, 3), null, 2));
     return;
   }
+
+  const existingPrices = await fetchAuthEnrichedMap();
+  let preservedCount = 0;
+
+  const rows = rawRows.map(({ _has_public_price, ...row }) => {
+    if (!_has_public_price && existingPrices.has(row.external_id)) {
+      const prev = existingPrices.get(row.external_id);
+      row.description = prev.description;
+      row.terms_of_use = prev.terms_of_use;
+      preservedCount++;
+    }
+    return row;
+  });
+
+  if (preservedCount > 0) {
+    console.log(`🛡️ נשמרו מחירים מחוברים קיימים עבור ${preservedCount} פריטים.`);
+  }
+
+  const activeCount = rows.filter((r) => r.is_active).length;
+  console.log(`📊 סיכום שליפה: ${rows.length} מוצרים (${activeCount} פעילים), שגיאות: ${hasErrors ? 'כן' : 'לא'}`);
 
   const BATCH_SIZE = 100;
   for (let i = 0; i < rows.length; i += BATCH_SIZE) {
@@ -451,9 +476,9 @@ async function syncHtzone() {
 
   const { error: countErr } = await supabase
     .from('global_clubs')
-    .update({ synced_items_count: activeCount })
+    .update({ synced_items_count: activeCount, last_synced_at: new Date().toISOString(), last_sync_status: 'synced' })
     .eq('club_key', CLUB_SOURCE);
-  if (countErr) console.warn('⚠️ אזהרה בעדכון synced_items_count ב-global_clubs:', countErr.message);
+  if (countErr) console.warn('⚠️ אזהרה בעדכון global_clubs:', countErr.message);
 
   console.log(`✅ סנכרון htzone הושלם: ${activeCount} הטבות פעילות (${rows.length} סה"כ עובדו, ${deactivated} כובו).`);
 }

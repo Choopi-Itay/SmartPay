@@ -1,9 +1,30 @@
 export const getDaysUntilExpiry = (expiryDateStr) => {
   if (!expiryDateStr) return Infinity;
   const expiry = new Date(expiryDateStr);
+  if (Number.isNaN(expiry.getTime())) return Infinity;
   const today = new Date();
   const diffTime = expiry - today;
   return Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+};
+
+const normalizeBrandKey = (value) =>
+  String(value || '')
+    .replace(/\s*\([^)]*\)\s*/g, ' ')
+    .replace(/^רשת\s+/i, '')
+    .replace(/\s+(בע"מ|בע״מ|בעמ)\s*$/i, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+
+const isBrandMatch = (storeQuery, brandCandidate) => {
+  const q = normalizeBrandKey(storeQuery);
+  const b = normalizeBrandKey(brandCandidate);
+  if (!q || !b) return false;
+  if (q === b) return true;
+  if (q.length >= 3 && b.length >= 3) {
+    return b.includes(q) || q.includes(b);
+  }
+  return false;
 };
 
 // המרת מזהי UUID לשמות מותגים קריאים מתוך availableBrands
@@ -22,8 +43,8 @@ const deduplicateClubWallets = (clubWallets = [], cleanInput = '') => {
   if (!Array.isArray(clubWallets) || clubWallets.length === 0) return [];
 
   const sortedByExactMatch = [...clubWallets].sort((a, b) => {
-    const aExact = (a.title || '').trim().toLowerCase() === cleanInput ? 1 : 0;
-    const bExact = (b.title || '').trim().toLowerCase() === cleanInput ? 1 : 0;
+    const aExact = isBrandMatch(cleanInput, a.title) ? 1 : 0;
+    const bExact = isBrandMatch(cleanInput, b.title) ? 1 : 0;
     if (bExact !== aExact) return bExact - aExact;
     return Number(b.discount_percent || 0) - Number(a.discount_percent || 0);
   });
@@ -58,6 +79,7 @@ const buildSingleStrategy = ({
   availableBrands = [],
   useExistingVouchers = true,
   useClubWallets = true,
+  preferredCardId = null,
 }) => {
   let remaining = numAmount;
   let totalSavings = 0;
@@ -70,18 +92,15 @@ const buildSingleStrategy = ({
         }
 
         const resolvedBrands = resolveItemBrands(item.applicableBrands || [], availableBrands);
-        const isGeneral = resolvedBrands.includes('כללי');
+        const isGeneral = resolvedBrands.some(b => normalizeBrandKey(b) === 'כללי');
 
         if (!isGeneral) {
           if (resolvedBrands.length === 0 || !cleanInput) return false;
-          const isMatch = resolvedBrands.some(b => {
-            const cleanBrand = (b || '').trim().toLowerCase();
-            return cleanInput === cleanBrand;
-          });
+          const isMatch = resolvedBrands.some(b => isBrandMatch(cleanInput, b));
           if (!isMatch) return false;
         }
 
-        return getDaysUntilExpiry(item.expiryDate) > 0;
+        return getDaysUntilExpiry(item.expiryDate) >= 0;
       })
     : [];
 
@@ -93,7 +112,7 @@ const buildSingleStrategy = ({
   for (const v of validVouchers) {
     const days = getDaysUntilExpiry(v.expiryDate);
     const resolvedBrands = resolveItemBrands(v.applicableBrands || [], availableBrands);
-    const isGeneral = resolvedBrands.includes('כללי');
+    const isGeneral = resolvedBrands.some(b => normalizeBrandKey(b) === 'כללי');
 
     if (days <= 30) {
       expiringItems.push(v);
@@ -135,6 +154,7 @@ const buildSingleStrategy = ({
         savings: savings,
         type: item.type,
         code: item.code,
+        receiptImageUrl: item.receiptImageUrl || null,
         daysLeft: getDaysUntilExpiry(item.expiryDate),
         action: item.type === 'StoreCredit' ? 'ממש זיכוי בקופה' : 'סרוק ברקוד בקופה',
       });
@@ -193,26 +213,43 @@ const buildSingleStrategy = ({
   // 5. שוברים כלליים
   applyBalanceItemList(generalVouchers);
 
-  // 6. השלמת יתרה בכרטיס אשראי
-  if (remaining > 0) {
-    const activeCards = walletState
-      .filter(item => item.type === 'CreditCard' && !item.isLocked)
-      .sort((a, b) => (b.discount || 0) - (a.discount || 0));
+  // 6. השלמת יתרה בכרטיס אשראי (תמיכה בבחירת כרטיס ספציפי להשוואה)
+  const activeCards = walletState
+    .filter(item => item.type === 'CreditCard' && !item.isLocked)
+    .sort((a, b) => (b.discount || 0) - (a.discount || 0));
 
-    const bestCard = activeCards[0];
-    if (bestCard) {
-      const savings = remaining * ((bestCard.discount || 0) / 100);
-      plan.push({
-        id: bestCard.id,
-        name: bestCard.name,
-        amount: remaining,
-        savings: savings,
-        type: bestCard.type,
-        action: 'פתח ב-Google Pay / Apple Pay',
-      });
-      totalSavings += savings;
-      remaining = 0;
-    }
+  const selectedCard = preferredCardId
+    ? activeCards.find(c => String(c.id) === String(preferredCardId)) || activeCards[0]
+    : activeCards[0];
+
+  const remainingBeforeCard = remaining;
+  const cardComparisons = activeCards.map(card => {
+    const pct = Number(card.discount || 0);
+    const cardSavings = remainingBeforeCard * (pct / 100);
+    return {
+      id: card.id,
+      name: card.name,
+      discount: pct,
+      coveredAmount: remainingBeforeCard,
+      savings: cardSavings,
+      finalPayOnRemaining: Math.max(0, remainingBeforeCard - cardSavings),
+    };
+  });
+
+  if (remaining > 0 && selectedCard) {
+    const pct = Number(selectedCard.discount || 0);
+    const savings = remaining * (pct / 100);
+    plan.push({
+      id: selectedCard.id,
+      name: selectedCard.name,
+      discountPercent: pct,
+      amount: remaining,
+      savings: savings,
+      type: selectedCard.type,
+      action: 'פתח ב-Google Pay / Apple Pay',
+    });
+    totalSavings += savings;
+    remaining = 0;
   }
 
   return {
@@ -222,6 +259,7 @@ const buildSingleStrategy = ({
     totalAmount: numAmount,
     totalSavings,
     effectiveDiscount: ((totalSavings / numAmount) * 100).toFixed(1),
+    cardComparisons,
     plan,
   };
 };
@@ -288,6 +326,30 @@ export const runOptimization = (
         useClubWallets: false,
       })
     );
+  }
+
+  const activeCards = walletState
+    .filter(item => item.type === 'CreditCard' && !item.isLocked)
+    .sort((a, b) => (b.discount || 0) - (a.discount || 0));
+
+  if (activeCards.length > 1) {
+    for (const card of activeCards.slice(1, 3)) {
+      strategies.push(
+        buildSingleStrategy({
+          id: `card_${card.id}`,
+          label: `💳 ${card.name} (${Number(card.discount || 0)}%)`,
+          subtitle: `השוואת חיסכון עם כרטיס ${card.name}`,
+          walletState,
+          numAmount,
+          cleanInput,
+          clubWallets,
+          availableBrands,
+          useExistingVouchers: true,
+          useClubWallets: true,
+          preferredCardId: card.id,
+        })
+      );
+    }
   }
 
   return {

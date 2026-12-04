@@ -154,7 +154,14 @@ export default function CheckoutScreen({
     if (hasActiveClubs) {
       for (const chainName of allClubChains) {
         const cleanName = (chainName || '').trim();
-        if (!cleanName) continue;
+        if (
+          !cleanName ||
+          cleanName.length > 35 ||
+          /^(דגם|מארז|סט|כרטיס\s+ל)\s/i.test(cleanName) ||
+          /מבית\s/i.test(cleanName)
+        ) {
+          continue;
+        }
         const key = cleanName.toLowerCase();
         const existing = storeMap.get(key) || {
           name: cleanName,
@@ -166,19 +173,33 @@ export default function CheckoutScreen({
       }
     }
 
+    for (const brand of availableBrands || []) {
+      const cleanName = (typeof brand === 'string' ? brand : brand?.name || '').trim();
+      if (!cleanName || cleanName === 'כללי') continue;
+      const key = cleanName.toLowerCase();
+      if (!storeMap.has(key)) {
+        storeMap.set(key, {
+          name: cleanName,
+          walletBalance: 0,
+          hasClub: false,
+        });
+      }
+    }
+
     return Array.from(storeMap.values()).sort((a, b) => {
       if (b.walletBalance !== a.walletBalance) return b.walletBalance - a.walletBalance;
+      if (Boolean(b.hasClub) !== Boolean(a.hasClub)) return b.hasClub ? 1 : -1;
       return a.name.localeCompare(b.name, 'he');
     });
   }, [userWallet, availableBrands, hasActiveClubs, allClubChains]);
 
   const filteredDropdownStores = useMemo(() => {
-  const q = storeName.trim().toLowerCase();
-  const list = !q
-    ? relevantStores
-    : relevantStores.filter((s) => s.name.toLowerCase().includes(q));
-  return list.slice(0, 60);
-}, [relevantStores, storeName]);
+    const q = storeName.trim().toLowerCase();
+    const list = !q
+      ? relevantStores
+      : relevantStores.filter((s) => s.name.toLowerCase().includes(q));
+    return list.slice(0, 60);
+  }, [relevantStores, storeName]);
 
   const promoClubOptions = useMemo(() => {
     const counts = new Map();
@@ -680,7 +701,6 @@ export default function CheckoutScreen({
 
           {!loadingClubData && showPromotions && (
             <>
-              {/* סרגל סינון לפי מועדון ומיון מחיר */}
               <View style={styles.promoControlsRow}>
                 <ScrollView
                   horizontal
@@ -697,11 +717,11 @@ export default function CheckoutScreen({
                     >
                       <Text
                         style={[
-                          styles.promoSortPillText,
-                          sortPromosByPrice && styles.promoSortPillTextActive,
+                          styles.promoFilterPillText,
+                          selectedPromoClub === 'ALL' && styles.promoFilterPillTextActive,
                         ]}
                       >
-                        {sortPromosByPrice ? 'מחיר: נמוך ← גבוה' : 'סדר מועדון (לחץ למחיר ↑)'}
+                        הכל ({catalogPromotions.length})
                       </Text>
                     </TouchableOpacity>
                   )}
@@ -795,13 +815,13 @@ export default function CheckoutScreen({
                     ) : null}
 
                     {promo.url ? (
-                    <TouchableOpacity
-                      style={styles.promoLinkBtn}
-                      onPress={() => Linking.openURL(promo.url)}
-                    >
-                      <Text style={styles.promoLink}>פתח קטגוריה באתר המועדון ↗</Text>
-                    </TouchableOpacity>
-                  ) : null}
+                      <TouchableOpacity
+                        style={styles.promoLinkBtn}
+                        onPress={() => Linking.openURL(promo.url)}
+                      >
+                        <Text style={styles.promoLink}>פתח קטגוריה באתר המועדון ↗</Text>
+                      </TouchableOpacity>
+                    ) : null}
                   </View>
                 );
               })}

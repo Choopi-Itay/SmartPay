@@ -14,7 +14,7 @@ const mapWalletRow = (item) => {
     type: item.item_type,
     originalAmount: parseFloat(item.original_amount ?? 0),
     balance: item.item_type === 'CreditCard' ? Infinity : currentBal,
-    discount: 0,
+    discount: parseFloat(item.discount_pct ?? 0),
     expiryDate: item.expiry_date,
     code: item.barcode_data || '',
     receiptImageUrl: item.receipt_image_url || null,
@@ -49,6 +49,7 @@ export const fetchWalletItems = async () => {
       expiry_date,
       barcode_data,
       receipt_image_url,
+      discount_pct,
       is_locked,
       is_active,
       item_brands (
@@ -98,7 +99,7 @@ export const deleteWalletItemFromDb = async (id) => {
 };
 
 /**
- * וידוא שכל המותגים שנבחרו (כולל חדשים שזוהו בסריקה כמו "דלתא") קיימים בטבלת brands ומחזירים UUID תקין
+ * וידוא שכל המותגים שנבחרו קיימים בטבלת brands ומחזירים UUID תקין
  */
 export const ensureBrandsExist = async (selectedBrands = [], availableBrands = []) => {
   if (!supabase || !selectedBrands || selectedBrands.length === 0) return [];
@@ -117,7 +118,6 @@ export const ensureBrandsExist = async (selectedBrands = [], availableBrands = [
       continue;
     }
 
-    // בדיקה אם קיים ב-DB אך טרם נטען מקומית
     const { data: dbExisting } = await supabase
       .from('brands')
       .select('id, name')
@@ -130,7 +130,6 @@ export const ensureBrandsExist = async (selectedBrands = [], availableBrands = [
       continue;
     }
 
-    // הוספת המותג החדש לטבלת brands
     const { data: inserted, error: insertErr } = await supabase
       .from('brands')
       .insert([{ name: cleanName }])
@@ -155,6 +154,7 @@ export const saveNewWalletItem = async (payload, selectedBrands = [], availableB
   const isCreditCard = itemType === 'CreditCard';
   const initialAmount = isCreditCard ? 0 : Number(payload.original_amount ?? payload.balance ?? 0);
   const currentBalance = isCreditCard ? 0 : Number(payload.balance ?? payload.current_balance ?? 0);
+  const discountPct = Number(payload.discount_pct ?? payload.discount ?? 0) || 0;
 
   const dbPayload = {
     ...(authUserId ? { user_id: authUserId } : {}),
@@ -162,6 +162,7 @@ export const saveNewWalletItem = async (payload, selectedBrands = [], availableB
     item_type: itemType,
     original_amount: initialAmount,
     current_balance: currentBalance,
+    discount_pct: discountPct,
     barcode_data: payload.barcode || payload.barcode_data || null,
     expiry_date: payload.expiry_date || payload.expiryDate || null,
     receipt_image_url: payload.receipt_image_url || payload.receiptImageUrl || null,
@@ -204,4 +205,49 @@ export const saveNewWalletItem = async (payload, selectedBrands = [], availableB
   }
 
   return itemData;
+};
+
+export const updateWalletItem = async (id, payload, selectedBrands = null, availableBrands = []) => {
+  if (!supabase || !id) return;
+
+  const itemType = payload.item_type || payload.type || 'Voucher';
+  const isCreditCard = itemType === 'CreditCard';
+  const discountPct = Number(payload.discount_pct ?? payload.discount ?? 0) || 0;
+
+  const updateFields = {
+    title: payload.name || payload.title || 'פריט ללא שם',
+    item_type: itemType,
+    discount_pct: discountPct,
+    barcode_data: payload.barcode ?? payload.barcode_data ?? null,
+    expiry_date: payload.expiry_date ?? payload.expiryDate ?? null,
+    receipt_image_url: payload.receipt_image_url ?? payload.receiptImageUrl ?? null,
+    is_locked: payload.is_locked ?? false,
+    updated_at: new Date().toISOString(),
+  };
+
+  if (!isCreditCard && payload.balance !== undefined) {
+    updateFields.current_balance = Number(payload.balance) || 0;
+  }
+
+  const { error } = await supabase
+    .from('wallet_items')
+    .update(updateFields)
+    .eq('id', id);
+
+  if (error) throw error;
+
+  if (Array.isArray(selectedBrands)) {
+    await supabase.from('item_brands').delete().eq('item_id', id);
+    if (selectedBrands.length > 0) {
+      const resolvedBrands = await ensureBrandsExist(selectedBrands, availableBrands);
+      const junctionRows = resolvedBrands.map((b) => ({
+        item_id: id,
+        brand_id: b.id,
+      }));
+      if (junctionRows.length > 0) {
+        const { error: junctionError } = await supabase.from('item_brands').insert(junctionRows);
+        if (junctionError) console.error('Junction update error:', junctionError.message);
+      }
+    }
+  }
 };
