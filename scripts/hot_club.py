@@ -417,6 +417,12 @@ def deactivate_stale_hot_benefits(client, active_ids: set[str], has_errors: bool
         log(f"🔕 סומנו כלא אקטיביות (is_active = false): {deactivated} הטבות שהוסרו מ-hot")
     return deactivated
 
+    if not items:
+            print("⚠️ לא נאספו הטבות כלל (ייתכן חסימת רשת/WAF מהסביבה הנוכחית). מדלג על עדכון ה-DB.")
+            return 2
+
+        if sync_db:
+            sync_hot_to_supabase(items, has_errors=bool(failed_calls))
 
 def sync_hot_to_supabase(items: list[dict], has_errors: bool = False, log=print):
     client = get_supabase_client()
