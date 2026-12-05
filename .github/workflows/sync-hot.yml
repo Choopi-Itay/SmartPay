@@ -1,0 +1,89 @@
+name: Scheduled HOT Club Ingestion
+
+on:
+  schedule:
+    - cron: '0 3 * * *' # הרצה אוטומטית בכל לילה ב-03:00 UTC
+  workflow_dispatch: # מאפשר הרצה ידנית בלחיצת כפתור מ-GitHub
+
+jobs:
+  sync-hot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install Python dependencies
+        run: |
+          for i in 1 2 3; do
+            python -m pip install --upgrade pip && pip install requests supabase python-dotenv && break
+            echo "pip install failed (attempt $i), retrying..."
+            sleep 5
+          done
+
+      - name: Run HOT Live Sync (requests)
+        id: sync_requests
+        continue-on-error: true
+        env:
+          EXPO_PUBLIC_SUPABASE_URL: ${{ secrets.EXPO_PUBLIC_SUPABASE_URL }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          HOT_MIN_KEEP_RATIO: "0.7"
+        run: |
+          for attempt in 1 2; do
+            echo "Starting HOT sync (requests) - attempt $attempt"
+            if python scripts/hot_club.py --no-files; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 2 ]; then
+              echo "Attempt $attempt failed, waiting 15s before retry..."
+              sleep 15
+            fi
+          done
+          exit 1
+
+      - name: Fallback to Browser Sync (Playwright) if requests failed
+        if: steps.sync_requests.outcome != 'success'
+        env:
+          EXPO_PUBLIC_SUPABASE_URL: ${{ secrets.EXPO_PUBLIC_SUPABASE_URL }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          HOT_MIN_KEEP_RATIO: "0.7"
+        run: |
+          echo "Requests sync failed or was blocked — switching to Playwright browser mode..."
+          pip install playwright && playwright install --with-deps chromium
+          python scripts/hot_club.py --browser --no-files
+
+      - name: Verify HOT sync in global_clubs
+        env:
+          EXPO_PUBLIC_SUPABASE_URL: ${{ secrets.EXPO_PUBLIC_SUPABASE_URL }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: |
+          python - <<'EOF'
+          import os
+          from supabase import create_client
+
+          url = (os.getenv("SUPABASE_URL") or os.getenv("EXPO_PUBLIC_SUPABASE_URL") or "").strip()
+          key = (os.getenv("SUPABASE_SERVICE_ROLE_KEY") or "").strip()
+          if not url or not key:
+              raise SystemExit("Missing Supabase credentials for verification")
+
+          client = create_client(url, key)
+          res = client.table("global_clubs").select("club_key, synced_items_count, last_sync_status, last_synced_at").eq("club_key", "hot").execute()
+          rows = res.data or []
+          if not rows:
+              raise SystemExit("HOT row not found in global_clubs")
+
+          row = rows[0]
+          count = row.get("synced_items_count") or 0
+          print("Verified global_clubs row:", row)
+          if count <= 0:
+              raise SystemExit(f"Unexpected synced_items_count for hot: {count}")
+          EOF
