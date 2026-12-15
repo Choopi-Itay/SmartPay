@@ -40,4 +40,17 @@ yarn-error.*
 /ios
 /android
 /profile
+
 scripts/out_hot/
+
+# פרופילי דפדפן של crawlers
+.htzone-profile/
+profile/
+*-profile/
+
+# לוגים ותוצרי build
+*.log
+logs/
+dist/
+__pycache__/
+*.pyc
