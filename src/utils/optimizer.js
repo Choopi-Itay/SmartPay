@@ -38,13 +38,13 @@ const resolveItemBrands = (rawBrands = [], availableBrands = []) => {
     .filter(Boolean);
 };
 
-// איחוד רשומות מועדון שחולקות את אותו ארנק/שובר למניעת ספירה כפולה של תקרת הטעינה (monthly_limit)
+// איחוד רשומות מועדון למניעת כפילות זהה תוך שמירה על הטבות שונות באחוזים שונים
 const deduplicateClubWallets = (clubWallets = [], cleanInput = '') => {
   if (!Array.isArray(clubWallets) || clubWallets.length === 0) return [];
 
   const sortedByExactMatch = [...clubWallets].sort((a, b) => {
-    const aExact = isBrandMatch(cleanInput, a.title) ? 1 : 0;
-    const bExact = isBrandMatch(cleanInput, b.title) ? 1 : 0;
+    const aExact = isBrandMatch(cleanInput, a.supplier_name || a.title) ? 1 : 0;
+    const bExact = isBrandMatch(cleanInput, b.supplier_name || b.title) ? 1 : 0;
     if (bExact !== aExact) return bExact - aExact;
     return Number(b.discount_percent || 0) - Number(a.discount_percent || 0);
   });
@@ -52,9 +52,10 @@ const deduplicateClubWallets = (clubWallets = [], cleanInput = '') => {
   const grouped = new Map();
 
   for (const club of sortedByExactMatch) {
-    const sourceKey = (club.club_source || 'histadrut').trim().toLowerCase();
-    const walletKey = (club.wallet_name || club.title || String(club.id)).trim().toLowerCase();
-    const compositeKey = `${sourceKey}::${walletKey}`;
+    const sourceKey = String(club.club_source || 'default').trim().toLowerCase();
+    const titleKey = normalizeBrandKey(club.title || club.supplier_name || cleanInput || '');
+    const pctKey = Number(club.discount_percent || 0);
+    const compositeKey = `${sourceKey}::${titleKey}::${pctKey}`;
 
     if (!grouped.has(compositeKey)) {
       grouped.set(compositeKey, { ...club });
@@ -164,20 +165,12 @@ const buildSingleStrategy = ({
     }
   };
 
-  // 1. פריטים שפגים תוך 30 יום
-  applyBalanceItemList(expiringItems);
-
-  // 2. זיכויים מחנות
-  applyBalanceItemList(storeCredits);
-
-  // 3. שוברים וגיפט-קארדים ייעודיים לרשת
-  applyBalanceItemList(brandVouchers);
-
-  // 4. ארנקי מועדון (מאוחדים למניעת ספירה כפולה של תקרת הטעינה החודשית)
   const uniqueClubWallets = deduplicateClubWallets(clubWallets, cleanInput);
 
-  if (useClubWallets && remaining > 0 && uniqueClubWallets.length > 0) {
-    for (const club of uniqueClubWallets) {
+  const applyClubWalletList = (list) => {
+    if (!useClubWallets || remaining <= 0 || list.length === 0) return;
+
+    for (const club of list) {
       if (remaining <= 0) break;
       const discountPct = Number(club.discount_percent || 0);
       if (discountPct <= 0) continue;
@@ -189,31 +182,64 @@ const buildSingleStrategy = ({
       if (useAmount > 0) {
         const savings = useAmount * (discountPct / 100);
         const clubLabel = club.wallet_name || club.club_source || 'מועדון צרכנות';
+        const matchedCard =
+          Array.isArray(club.eligibleCards) && club.eligibleCards.length > 0
+            ? club.eligibleCards[0]
+            : null;
+        const cardDisplay =
+          matchedCard?.displayLabel ||
+          matchedCard?.card_nickname ||
+          club.recommendedCardLabel ||
+          null;
 
         plan.push({
           id: `club_${club.id}`,
-          name: `${club.title} (${clubLabel})`,
+          name: cardDisplay
+            ? `${club.title} (${clubLabel}) • ${cardDisplay}`
+            : `${club.title} (${clubLabel})`,
           walletName: club.wallet_name,
           discountPercent: discountPct,
           monthlyLimit: limitNum > 0 ? limitNum : null,
           redimType: club.redim_type,
+          paymentMethodId: matchedCard?.id || club.recommendedPaymentMethodId || null,
+          cardLabel: cardDisplay,
+          eligibleCards: club.eligibleCards || [],
           amount: useAmount,
           actualPay: useAmount - savings,
           savings: savings,
           type: 'ClubWallet',
-          action: `טען ארנק ב-${clubLabel}`,
+          action: cardDisplay
+            ? `שלם באמצעות ${cardDisplay} (${clubLabel})`
+            : `טען ארנק ב-${clubLabel}`,
         });
 
         totalSavings += savings;
         remaining -= useAmount;
       }
     }
+  };
+
+  const maxClubDiscount = useClubWallets
+    ? Math.max(0, ...uniqueClubWallets.map(c => Number(c.discount_percent || 0)))
+    : 0;
+
+  const maxBrandVoucherDiscount = brandVouchers.length > 0
+    ? Math.max(0, ...brandVouchers.map(v => Number(v.discount || 0)))
+    : 0;
+
+  applyBalanceItemList(expiringItems);
+  applyBalanceItemList(storeCredits);
+
+  if (useClubWallets && maxClubDiscount > maxBrandVoucherDiscount) {
+    applyClubWalletList(uniqueClubWallets);
+    applyBalanceItemList(brandVouchers);
+  } else {
+    applyBalanceItemList(brandVouchers);
+    applyClubWalletList(uniqueClubWallets);
   }
 
-  // 5. שוברים כלליים
   applyBalanceItemList(generalVouchers);
 
-  // 6. השלמת יתרה בכרטיס אשראי (תמיכה בבחירת כרטיס ספציפי להשוואה)
   const activeCards = walletState
     .filter(item => item.type === 'CreditCard' && !item.isLocked)
     .sort((a, b) => (b.discount || 0) - (a.discount || 0));

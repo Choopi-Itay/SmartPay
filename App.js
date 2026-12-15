@@ -31,7 +31,7 @@ import {
   saveNewWalletItem,
   ensureBrandsExist,
 } from './src/services/walletService';
-import { fetchAllActiveClubChains } from './src/services/clubBenefits';
+import { fetchUserPaymentMethods } from './src/services/clubBenefits';
 
 export default function App() {
   const [session, setSession] = useState(null);
@@ -42,6 +42,8 @@ export default function App() {
   const [currentTab, setCurrentTab] = useState('checkout');
   const [availableBrands, setAvailableBrands] = useState([]);
   const [userWallet, setUserWallet] = useState([]);
+  const [userPaymentMethods, setUserPaymentMethods] = useState([]);
+  const [clubsVersion, setClubsVersion] = useState(0);
   const realtimeTimerRef = useRef(null);
 
   useEffect(() => {
@@ -62,6 +64,7 @@ export default function App() {
       if (event === 'SIGNED_OUT') {
         setIsBiometricUnlocked(false);
         setUserWallet([]);
+        setUserPaymentMethods([]);
       }
     });
 
@@ -93,10 +96,19 @@ export default function App() {
     };
   }, [session, isBiometricUnlocked]);
 
+  const loadPaymentMethods = async () => {
+    try {
+      const methods = await fetchUserPaymentMethods();
+      setUserPaymentMethods(methods || []);
+    } catch (err) {
+      console.log('Error fetching payment methods:', err);
+    }
+  };
+
   const loadInitialData = async () => {
     setLoading(true);
     try {
-      const [brandsData, walletData] = await Promise.all([
+      const [brandsData, walletData, methodsData] = await Promise.all([
         fetchBrands().catch((err) => {
           console.log('Error fetching brands:', err);
           return [];
@@ -109,11 +121,12 @@ export default function App() {
           );
           return [];
         }),
-        fetchAllActiveClubChains().catch(() => []),
+        fetchUserPaymentMethods().catch(() => []),
       ]);
 
       setAvailableBrands(brandsData || []);
       setUserWallet(walletData || []);
+      setUserPaymentMethods(methodsData || []);
     } finally {
       setLoading(false);
     }
@@ -121,15 +134,22 @@ export default function App() {
 
   const loadWallet = async () => {
     try {
-      const [walletData, brandsData] = await Promise.all([
+      const [walletData, brandsData, methodsData] = await Promise.all([
         fetchWalletItems(),
         fetchBrands().catch(() => null),
+        fetchUserPaymentMethods().catch(() => null),
       ]);
       setUserWallet(walletData);
       if (brandsData) setAvailableBrands(brandsData);
+      if (methodsData) setUserPaymentMethods(methodsData);
     } catch (err) {
       console.log('Error loading wallet:', err);
     }
+  };
+
+  const handleClubsChanged = async () => {
+    setClubsVersion((prev) => prev + 1);
+    await loadPaymentMethods();
   };
 
   const handleBiometricAuth = async () => {
@@ -427,29 +447,35 @@ export default function App() {
               </View>
             )}
 
-            {currentTab === 'checkout' ? (
+            <View style={{ display: currentTab === 'checkout' ? 'flex' : 'none' }}>
               <CheckoutScreen
                 userWallet={userWallet}
+                userPaymentMethods={userPaymentMethods}
                 availableBrands={availableBrands}
                 hasHistadrut={hasHistadrut}
+                clubsVersion={clubsVersion}
                 onToggleLock={handleToggleLock}
                 onConfirmPurchase={handleConfirmPurchase}
               />
-            ) : (
+            </View>
+
+            <View style={{ display: currentTab === 'wallet' ? 'flex' : 'none' }}>
               <WalletScreen
+                isActive={currentTab === 'wallet'}
                 userWallet={userWallet}
                 availableBrands={availableBrands}
                 hasHistadrut={hasHistadrut}
                 currentUser={session.user}
                 onSignOut={handleSignOut}
                 onToggleHistadrut={() => setHasHistadrut((prev) => !prev)}
+                onClubsChanged={handleClubsChanged}
                 onAddItem={handleAddItem}
                 onUpdateItem={handleUpdateItem}
                 onDeleteItem={handleDeleteItem}
                 onToggleLock={handleToggleLock}
                 onRefreshWallet={loadWallet}
               />
-            )}
+            </View>
           </ScrollView>
         </KeyboardAvoidingView>
       </SafeAreaView>
@@ -515,6 +541,7 @@ const styles = StyleSheet.create({
     backgroundColor: '#E2E8F0',
     padding: 4,
     marginTop: 5,
+    zIndex: 50,
   },
   tabButton: {
     flex: 1,

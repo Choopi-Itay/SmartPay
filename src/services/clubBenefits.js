@@ -1,356 +1,367 @@
 import { supabase } from '../../supabase';
 
-let cachedClubChains = null;
-let cachedClubsKey = '';
-let cachedAt = 0;
-let attemptedInitialSeed = false;
+const CACHE_TTL_MS = 15 * 60 * 1000;
 
-const CHAIN_CACHE_TTL_MS = 5 * 60 * 1000; // 5 דקות
+let cachedGlobalClubs = null;
+let cachedGlobalClubsAt = 0;
 
-export function invalidateClubCache() {
-  cachedClubChains = null;
-  cachedClubsKey = '';
-  cachedAt = 0;
-}
+let cachedChainsByKey = new Map();
 
-function normalizeText(value) {
+const CLUB_SOURCE_ALIASES = {
+  hot: ['hot'],
+  pais: ['pais'],
+  buyme: ['buyme'],
+  histadrut: ['histadrut'],
+  htzone: ['htzone', 'hitechzone', 'hi_tech_zone'],
+  isracard: ['isracard'],
+};
+
+export function escapePostgrestTerm(value) {
   return String(value || '')
-    .replace(/\s*\([^)]*\)\s*/g, ' ')
+    .replace(/[%_*(),]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
 
-function canonicalChainName(value) {
-  return normalizeText(value)
-    .replace(/^רשת\s+/i, '')
-    .replace(/\s+(בע"מ|בע״מ|בעמ)\s*$/i, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-function escapePostgrestTerm(term) {
-  return String(term || '').replace(/[%_,]/g, ' ').replace(/\s+/g, ' ').trim();
-}
-
-// 1. שליפת כל המועדונים הפעילים במערכת
-export async function fetchAllGlobalClubs() {
-  const { data, error } = await supabase
-    .from('global_clubs')
-    .select('id, club_key, display_name, club_type, sync_strategy, synced_items_count')
-    .eq('is_test', false)
-    .order('synced_items_count', { ascending: false, nullsFirst: false })
-    .order('display_name', { ascending: true });
-
-  if (error) {
-    console.warn('[clubBenefits] fetchAllGlobalClubs error:', error.message);
-    return [];
-  }
-  return data || [];
-}
-
-// 2. שליפת המועדונים המשויכים למשתמש המחובר (כולל אתחול ברירת מחדל אם ריק)
-export async function fetchUserSelectedClubs() {
-  const { data: userData, error: authError } = await supabase.auth.getUser();
-  const userId = userData?.user?.id;
-  if (authError || !userId) {
-    return { clubIds: [], clubKeys: [] };
-  }
-
-  const [allClubs, userMethodsRes] = await Promise.all([
-    fetchAllGlobalClubs(),
-    supabase
-      .from('user_payment_methods')
-      .select('club_id')
-      .eq('user_id', userId),
-  ]);
-
-  if (userMethodsRes.error) {
-    console.warn('[clubBenefits] user_payment_methods error:', userMethodsRes.error.message);
-    return { clubIds: [], clubKeys: [] };
-  }
-
-  let rows = userMethodsRes.data || [];
-
-  if (rows.length === 0 && !attemptedInitialSeed && allClubs.length > 0) {
-    attemptedInitialSeed = true;
-    const defaultClub =
-      allClubs.find((c) => c.club_key === 'histadrut') ||
-      allClubs.find((c) => Number(c.synced_items_count || 0) > 0);
-
-    if (defaultClub) {
-      const { error: seedErr } = await supabase
-        .from('user_payment_methods')
-        .upsert(
-          {
-            user_id: userId,
-            club_id: defaultClub.id,
-            card_nickname: defaultClub.display_name || defaultClub.club_key,
-          },
-          { onConflict: 'user_id,club_id' }
-        );
-      if (!seedErr) {
-        rows = [{ club_id: defaultClub.id }];
-      } else {
-        console.warn('[clubBenefits] initial seed error:', seedErr.message);
+export function expandClubSourceKeys(keys = []) {
+  const expanded = new Set();
+  for (const rawKey of keys || []) {
+    const normalized = String(rawKey || '').trim().toLowerCase();
+    if (!normalized) continue;
+    expanded.add(normalized);
+    const aliases = CLUB_SOURCE_ALIASES[normalized];
+    if (Array.isArray(aliases)) {
+      for (const alias of aliases) {
+        expanded.add(alias);
       }
     }
   }
-
-  const clubIdToKey = new Map(allClubs.map((c) => [c.id, c.club_key]));
-  const clubIds = [...new Set(rows.map((r) => r.club_id).filter(Boolean))];
-  const clubKeys = [...new Set(clubIds.map((id) => clubIdToKey.get(id)).filter(Boolean))];
-
-  return { clubIds, clubKeys };
+  return Array.from(expanded);
 }
 
-// 3. הוספה או הסרה של מועדון עבור המשתמש המחובר
-export async function setUserClubMembership(clubId, shouldEnable) {
-  const { data: userData } = await supabase.auth.getUser();
-  const userId = userData?.user?.id;
-  if (!userId) throw new Error('משתמש לא מחובר');
+export function invalidateClubCache() {
+  cachedGlobalClubs = null;
+  cachedGlobalClubsAt = 0;
+  cachedChainsByKey.clear();
+}
 
-  if (shouldEnable) {
-    const allClubs = await fetchAllGlobalClubs();
-    const matchedClub = allClubs.find((c) => c.id === clubId);
-    const nickname = matchedClub?.display_name || matchedClub?.club_key || 'מועדון צרכנות';
+export function addChainCandidate(canonicalMap, rawName, hasClub = true) {
+  const clean = String(rawName || '')
+    .replace(/\s*\([^)]*\)\s*/g, ' ')
+    .replace(/^רשת\s+/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
 
-    const { error } = await supabase
-      .from('user_payment_methods')
-      .upsert(
-        {
-          user_id: userId,
-          club_id: clubId,
-          card_nickname: nickname,
-        },
-        { onConflict: 'user_id,club_id' }
-      );
-    if (error) throw error;
-  } else {
-    const { error } = await supabase
-      .from('user_payment_methods')
-      .delete()
-      .eq('user_id', userId)
-      .eq('club_id', clubId);
-    if (error) throw error;
+  if (
+    !clean ||
+    clean.length < 2 ||
+    clean.length > 50 ||
+    /^(דגם|מארז|סט|כרטיס\s+ל)\s/i.test(clean) ||
+    /מבית\s/i.test(clean)
+  ) {
+    return;
   }
 
-  invalidateClubCache();
+  const key = clean.toLowerCase();
+  const existing = canonicalMap.get(key);
+  if (!existing) {
+    canonicalMap.set(key, { name: clean, hasClub: Boolean(hasClub) });
+  } else if (hasClub) {
+    existing.hasClub = true;
+  }
 }
 
-// 4. שליפת מפתחות המועדונים הפעילים של המשתמש
+export async function fetchAllGlobalClubs(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && cachedGlobalClubs && now - cachedGlobalClubsAt < CACHE_TTL_MS) {
+    return cachedGlobalClubs;
+  }
+
+  const { data, error } = await supabase
+    .from('global_clubs')
+    .select('id, club_key, display_name')
+    .order('display_name', { ascending: true });
+
+  if (error || !Array.isArray(data)) {
+    if (error) console.warn('[clubBenefits] fetchAllGlobalClubs error:', error.message);
+    return cachedGlobalClubs || [];
+  }
+
+  cachedGlobalClubs = data;
+  cachedGlobalClubsAt = now;
+  return data;
+}
+
+export async function fetchUserPaymentMethods() {
+  const { data: authData } = await supabase.auth.getUser();
+  const userId = authData?.user?.id;
+  if (!userId) return [];
+
+  const { data, error } = await supabase
+    .from('user_payment_methods')
+    .select(`
+      id,
+      user_id,
+      method_type,
+      club_id,
+      issuer_club_id,
+      last_4_digits,
+      card_nickname,
+      club:club_id (id, club_key, display_name),
+      issuer_club:issuer_club_id (id, club_key, display_name)
+    `)
+    .eq('user_id', userId);
+
+  if (error || !Array.isArray(data)) {
+    if (error) console.warn('[clubBenefits] fetchUserPaymentMethods error:', error.message);
+    return [];
+  }
+
+  return data.map((row) => ({
+    ...row,
+    club_key: row.club?.club_key || null,
+    club_display_name: row.club?.display_name || null,
+    issuer_club_key: row.issuer_club?.club_key || null,
+    issuer_club_display_name: row.issuer_club?.display_name || null,
+  }));
+}
+
 export async function fetchUserActiveClubKeys() {
-  const { clubKeys } = await fetchUserSelectedClubs();
-  return clubKeys;
-}
+  const methods = await fetchUserPaymentMethods();
+  const keys = new Set();
 
-async function fetchPaginatedColumn(table, column, benefitType, clubKeys, pageSize = 1000) {
-  const values = [];
-  let from = 0;
-
-  while (true) {
-    let q = supabase
-      .from(table)
-      .select(column)
-      .eq('is_active', true)
-      .eq('benefit_type', benefitType)
-      .in('club_source', clubKeys);
-
-    if (benefitType === 'catalog') {
-      q = q.not(column, 'is', null);
-    }
-
-    const { data, error } = await q.range(from, from + pageSize - 1);
-    if (error) {
-      console.warn(`[clubBenefits] fetchPaginatedColumn (${benefitType}) error:`, error.message);
-      break;
-    }
-    if (!data || data.length === 0) break;
-
-    for (const row of data) {
-      if (row[column]) values.push(row[column]);
-    }
-
-    if (data.length < pageSize) break;
-    from += pageSize;
+  for (const m of methods) {
+    if (m.club_key) keys.add(String(m.club_key).toLowerCase());
+    if (m.issuer_club_key) keys.add(String(m.issuer_club_key).toLowerCase());
   }
 
-  return values;
+  return Array.from(keys);
 }
 
-// 5. שליפת כל שמות הרשתות הזמינות במועדונים שנבחרו (קריאת RPC מהירה עם גיבוי לדפדוף)
-export async function fetchAllActiveClubChains(forceRefresh = false, activeClubKeys = null) {
-  const keysToUse = activeClubKeys !== null ? activeClubKeys : await fetchUserActiveClubKeys();
+export async function fetchUserSelectedClubs() {
+  const [globalClubs, paymentMethods] = await Promise.all([
+    fetchAllGlobalClubs(),
+    fetchUserPaymentMethods(),
+  ]);
+
+  const clubKeys = new Set();
+  for (const m of paymentMethods) {
+    if (m.club_key) clubKeys.add(String(m.club_key).toLowerCase());
+    if (m.issuer_club_key) clubKeys.add(String(m.issuer_club_key).toLowerCase());
+  }
+
+  return {
+    clubs: globalClubs,
+    clubKeys: Array.from(clubKeys),
+    paymentMethods,
+  };
+}
+
+export async function addUserPaymentMethod(payload) {
+  const { data: authData } = await supabase.auth.getUser();
+  const userId = authData?.user?.id;
+  if (!userId) {
+    throw new Error('משתמש לא מחובר');
+  }
+
+  const rowToInsert = {
+    user_id: userId,
+    method_type: payload.method_type,
+    club_id: payload.club_id ?? null,
+    issuer_club_id: payload.issuer_club_id ?? null,
+    last_4_digits: payload.last_4_digits ?? null,
+    card_nickname: payload.card_nickname ?? null,
+  };
+
+  const { data, error } = await supabase
+    .from('user_payment_methods')
+    .insert(rowToInsert)
+    .select()
+    .single();
+
+  if (error) {
+    if (error.code === '23505') {
+      throw new Error('אמצעי תשלום או מועדון זה כבר קיים בחשבון.');
+    }
+    throw error;
+  }
+
+  cachedChainsByKey.clear();
+  return data;
+}
+
+export function matchEligiblePaymentMethods(benefit, paymentMethods = []) {
+  const benefitKey = String(benefit?.club_source || '').trim().toLowerCase();
+  const expandedBenefitKeys = new Set(expandClubSourceKeys([benefitKey]));
+
+  const scored = [];
+  for (const pm of paymentMethods || []) {
+    const pmClubKey = String(pm.club_key || '').trim().toLowerCase();
+    const pmIssuerKey = String(pm.issuer_club_key || '').trim().toLowerCase();
+
+    const matchesClub = pmClubKey && expandedBenefitKeys.has(pmClubKey);
+    const matchesIssuer = pmIssuerKey && expandedBenefitKeys.has(pmIssuerKey);
+
+    if (!matchesClub && !matchesIssuer) continue;
+
+    let score = 0;
+    let matchKind = 'club_membership';
+
+    if (pm.method_type === 'credit_card') {
+      matchKind = 'club_credit_card';
+      score += matchesClub ? 35 : 25;
+    } else if (pm.method_type === 'club_membership' && matchesClub) {
+      matchKind = 'club_membership';
+      score += 10;
+    }
+
+    const baseLabel =
+      pm.card_nickname ||
+      pm.club_display_name ||
+      pm.issuer_club_display_name ||
+      (pm.method_type === 'credit_card' ? 'כרטיס אשראי של המועדון' : 'חברות מועדון');
+
+    const displayLabel = pm.last_4_digits
+      ? `${baseLabel} (${pm.last_4_digits})`
+      : baseLabel;
+
+    scored.push({
+      ...pm,
+      matchKind,
+      displayLabel,
+      _score: score,
+    });
+  }
+
+  return scored.sort((a, b) => b._score - a._score);
+}
+
+export async function searchClubChainsByQuery(query, activeClubKeys = null) {
+  const cleanQuery = escapePostgrestTerm(query);
+  if (!cleanQuery || cleanQuery.length < 3) return [];
+
+  const baseKeys = activeClubKeys !== null ? activeClubKeys : await fetchUserActiveClubKeys();
+  const keysToUse = expandClubSourceKeys(baseKeys);
   if (!keysToUse || keysToUse.length === 0) return [];
 
-  const cacheSignature = [...keysToUse].sort().join(',');
-  const isCacheValid =
-    cachedClubChains &&
-    !forceRefresh &&
-    cachedClubsKey === cacheSignature &&
-    Date.now() - cachedAt < CHAIN_CACHE_TTL_MS;
+  const { data, error } = await supabase
+    .from('club_benefits')
+    .select('supplier_name, title')
+    .eq('is_active', true)
+    .in('club_source', keysToUse)
+    .or(`supplier_name.ilike.%${cleanQuery}%,title.ilike.%${cleanQuery}%`)
+    .limit(100);
 
-  if (isCacheValid) {
-    return cachedClubChains;
+  if (error || !Array.isArray(data)) {
+    if (error) console.warn('[clubBenefits] searchClubChainsByQuery error:', error.message);
+    return [];
   }
 
   const canonicalMap = new Map();
-
-  // ניסיון ראשון: קריאת RPC מהירה בצד השרת (מחזירה שמות ייחודיים בלבד)
-  const { data: rpcData, error: rpcError } = await supabase.rpc('get_active_club_chains', {
-    p_club_keys: keysToUse,
-  });
-
-  if (!rpcError && Array.isArray(rpcData)) {
-    for (const row of rpcData) {
-      const clean = normalizeText(row.chain_name);
-      const canon = canonicalChainName(clean);
-      if (canon && canon !== 'מפעל הפיס') {
-        const key = canon.toLowerCase();
-        if (!canonicalMap.has(key)) {
-          canonicalMap.set(key, canon);
-        }
-      }
-    }
-
-    cachedClubsKey = cacheSignature;
-    cachedClubChains = Array.from(canonicalMap.values());
-    cachedAt = Date.now();
-    return cachedClubChains;
+  for (const row of data) {
+    if (row.supplier_name) addChainCandidate(canonicalMap, row.supplier_name, true);
+    if (row.title) addChainCandidate(canonicalMap, row.title, true);
   }
 
-  // גיבוי: דפדוף מלא אם פונקציית ה-RPC טרם הוגדרה ב-DB
-  const [walletTitles, catalogSuppliers] = await Promise.all([
-    fetchPaginatedColumn('club_benefits', 'title', 'wallet', keysToUse),
-    fetchPaginatedColumn('club_benefits', 'supplier_name', 'catalog', keysToUse),
-  ]);
-
-  for (const rawTitle of walletTitles) {
-    const clean = normalizeText(rawTitle);
-    const canon = canonicalChainName(clean);
-    if (canon) {
-      const key = canon.toLowerCase();
-      if (!canonicalMap.has(key)) {
-        canonicalMap.set(key, clean);
-      }
-    }
-  }
-
-  for (const rawSupplier of catalogSuppliers) {
-    const clean = normalizeText(rawSupplier);
-    const canon = canonicalChainName(clean);
-    if (canon && canon !== 'מפעל הפיס') {
-      const key = canon.toLowerCase();
-      if (!canonicalMap.has(key)) {
-        canonicalMap.set(key, canon);
-      }
-    }
-  }
-
-  cachedClubsKey = cacheSignature;
-  cachedClubChains = Array.from(canonicalMap.values());
-  cachedAt = Date.now();
-  return cachedClubChains;
+  return Array.from(canonicalMap.values()).map((item) => item.name);
 }
 
-export const searchClubChains = fetchAllActiveClubChains;
-
-// 6. שליפת הטבות ארנק לרשת שנבחרה — התאמה מדויקת/ממוקדת לשם הרשת בלבד
-export async function findWalletPaymentBenefits(merchantQuery, activeClubKeys = null) {
-  const cleanQuery = escapePostgrestTerm(merchantQuery);
-  if (!cleanQuery || cleanQuery.length < 2) return [];
-
-  const keysToUse = activeClubKeys !== null ? activeClubKeys : await fetchUserActiveClubKeys();
+export async function fetchAllActiveClubChains(forceRefresh = false, activeClubKeys = null) {
+  const baseKeys = activeClubKeys !== null ? activeClubKeys : await fetchUserActiveClubKeys();
+  const keysToUse = expandClubSourceKeys(baseKeys);
   if (!keysToUse || keysToUse.length === 0) return [];
 
-  const canonQuery = canonicalChainName(cleanQuery).toLowerCase();
-  const rawLower = normalizeText(cleanQuery).toLowerCase();
+  const cacheKey = [...keysToUse].sort().join(',');
+  const now = Date.now();
+  const cached = cachedChainsByKey.get(cacheKey);
+  if (!forceRefresh && cached && now - cached.timestamp < CACHE_TTL_MS) {
+    return cached.chains;
+  }
 
-  const [allClubs, benefitsRes] = await Promise.all([
-    fetchAllGlobalClubs(),
-    supabase
-      .from('club_benefits')
-      .select('id, external_id, club_source, title, discount_percent, wallet_name, monthly_limit, redim_type, search_keywords')
-      .eq('is_active', true)
-      .eq('benefit_type', 'wallet')
-      .in('club_source', keysToUse)
-      .ilike('title', `%${cleanQuery}%`)
-      .order('discount_percent', { ascending: false, nullsFirst: false }),
-  ]);
+  const { data, error } = await supabase
+    .from('club_benefits')
+    .select('supplier_name, title')
+    .eq('is_active', true)
+    .in('club_source', keysToUse)
+    .limit(1500);
 
-  if (benefitsRes.error) {
-    console.warn('[clubBenefits] findWalletPaymentBenefits error:', benefitsRes.error.message);
+  if (error || !Array.isArray(data)) {
+    if (error) console.warn('[clubBenefits] fetchAllActiveClubChains error:', error.message);
+    return cached?.chains || [];
+  }
+
+  const canonicalMap = new Map();
+  for (const row of data) {
+    if (row.supplier_name) addChainCandidate(canonicalMap, row.supplier_name, true);
+  }
+
+  const chains = Array.from(canonicalMap.values()).map((item) => item.name);
+  cachedChainsByKey.set(cacheKey, { timestamp: now, chains });
+  return chains;
+}
+
+export async function findWalletPaymentBenefits(storeName, activeClubKeys = null, paymentMethods = []) {
+  const cleanStore = escapePostgrestTerm(storeName);
+  if (!cleanStore) return [];
+
+  const baseKeys = activeClubKeys !== null ? activeClubKeys : await fetchUserActiveClubKeys();
+  const keysToUse = expandClubSourceKeys(baseKeys);
+  if (!keysToUse || keysToUse.length === 0) return [];
+
+  const { data, error } = await supabase
+    .from('club_benefits')
+    .select('*')
+    .eq('is_active', true)
+    .eq('benefit_type', 'wallet')
+    .in('club_source', keysToUse)
+    .or(`supplier_name.ilike.%${cleanStore}%,title.ilike.%${cleanStore}%,search_keywords.ilike.%${cleanStore}%`)
+    .limit(60);
+
+  if (error || !Array.isArray(data)) {
+    if (error) console.warn('[clubBenefits] findWalletPaymentBenefits error:', error.message);
     return [];
   }
 
-  const rows = (benefitsRes.data || []).filter((r) => {
-    const itemTitleNorm = normalizeText(r.title).toLowerCase();
-    const itemCanon = canonicalChainName(r.title).toLowerCase();
-    return (
-      itemTitleNorm === rawLower ||
-      itemCanon === canonQuery ||
-      (canonQuery.length >= 3 && (itemCanon.includes(canonQuery) || canonQuery.includes(itemCanon)))
-    );
+  return data.map((benefit) => {
+    const eligibleCards = matchEligiblePaymentMethods(benefit, paymentMethods);
+    const bestCard = eligibleCards[0] || null;
+    const isCardSpecificBenefit =
+      /כרטיס\s*(אשראי)?|ויזה|מאסטרקארד|ישראכרט|כאל|מקס/i.test(
+        `${benefit.title || ''} ${benefit.description || ''} ${benefit.terms_of_use || ''}`
+      );
+
+    return {
+      ...benefit,
+      benefitOriginType: isCardSpecificBenefit ? 'club_credit_card' : 'club_membership',
+      eligibleCards,
+      recommendedPaymentMethodId: bestCard?.id || null,
+      recommendedCardLabel: bestCard?.displayLabel || null,
+      recommendedCardKind: bestCard?.matchKind || null,
+    };
   });
-
-  const clubNameMap = new Map(allClubs.map((c) => [c.club_key, c.display_name]));
-
-  return rows
-    .map((item) => {
-      const clubName = clubNameMap.get(item.club_source) || item.club_source;
-      const rawWallet = String(item.wallet_name || '').trim();
-      const displayWalletName =
-        rawWallet && !rawWallet.includes(clubName)
-          ? `${clubName} • ${rawWallet}`
-          : rawWallet || clubName;
-
-      return {
-        ...item,
-        wallet_name: displayWalletName,
-      };
-    })
-    .sort((a, b) => Number(b.discount_percent || 0) - Number(a.discount_percent || 0));
 }
 
-// 7. שליפת הטבות קטלוג/מבצעים לרשת שנבחרה — מאוזנת בין כל המועדונים הפעילים
-export async function findCatalogPromotions(merchantQuery, activeClubKeys = null) {
-  const cleanQuery = escapePostgrestTerm(merchantQuery);
-  if (!cleanQuery || cleanQuery.length < 2) return [];
+export async function findCatalogPromotions(storeName, activeClubKeys = null) {
+  const cleanStore = escapePostgrestTerm(storeName);
+  if (!cleanStore) return [];
 
-  const keysToUse = activeClubKeys !== null ? activeClubKeys : await fetchUserActiveClubKeys();
+  const baseKeys = activeClubKeys !== null ? activeClubKeys : await fetchUserActiveClubKeys();
+  const keysToUse = expandClubSourceKeys(baseKeys);
   if (!keysToUse || keysToUse.length === 0) return [];
 
-  const canonTerm = escapePostgrestTerm(canonicalChainName(cleanQuery));
-  const searchTerm = canonTerm.length >= 2 ? canonTerm : cleanQuery;
-  const perClubLimit = Math.max(10, Math.ceil(40 / keysToUse.length));
+  const { data, error } = await supabase
+    .from('club_benefits')
+    .select('id, external_id, club_source, title, supplier_name, short_description, description, terms_of_use, url')
+    .eq('is_active', true)
+    .eq('benefit_type', 'catalog')
+    .in('club_source', keysToUse)
+    .or(`supplier_name.ilike.%${cleanStore}%,title.ilike.%${cleanStore}%,search_keywords.ilike.%${cleanStore}%`)
+    .limit(40);
 
-  const clubResults = await Promise.all(
-    keysToUse.map(async (clubKey) => {
-      const { data, error } = await supabase
-        .from('club_benefits')
-        .select('id, external_id, club_source, title, supplier_name, short_description, description, terms_of_use, url')
-        .eq('is_active', true)
-        .eq('benefit_type', 'catalog')
-        .eq('club_source', clubKey)
-        .or(
-          `supplier_name.ilike.%${searchTerm}%,title.ilike.%${searchTerm}%,search_keywords.ilike.%${searchTerm}%`
-        )
-        .limit(perClubLimit);
-
-      if (error || !data) return [];
-      return data;
-    })
-  );
-
-  const seenIds = new Set();
-  const combined = [];
-
-  for (const list of clubResults) {
-    for (const row of list) {
-      if (!row?.id || seenIds.has(row.id)) continue;
-      seenIds.add(row.id);
-      combined.push(row);
-    }
+  if (error || !Array.isArray(data)) {
+    if (error) console.warn('[clubBenefits] findCatalogPromotions error:', error.message);
+    return [];
   }
 
-  return combined;
+  return data;
 }

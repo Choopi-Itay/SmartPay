@@ -1,15 +1,15 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { 
-  StyleSheet, Text, View, TouchableOpacity, TextInput, ScrollView, 
-  Alert, Keyboard, Modal, ActivityIndicator, Linking, Image 
+import {
+  StyleSheet, Text, View, TouchableOpacity, TextInput, ScrollView,
+  Alert, Keyboard, Modal, ActivityIndicator, Linking, Image
 } from 'react-native';
 import { runOptimization, getDaysUntilExpiry } from '../utils/optimizer';
-import { 
+import {
   fetchAllGlobalClubs,
-  fetchUserActiveClubKeys,
-  fetchAllActiveClubChains,
-  findWalletPaymentBenefits, 
-  findCatalogPromotions 
+  fetchUserSelectedClubs,
+  searchClubChainsByQuery,
+  findWalletPaymentBenefits,
+  findCatalogPromotions
 } from '../services/clubBenefits';
 
 const BALANCE_ITEM_TYPES = ['Voucher', 'GiftCard', 'StoreCredit'];
@@ -24,7 +24,6 @@ const CLUB_BADGE_THEMES = {
 function extractPromoPricing(promo) {
   const combined = `${promo.description || ''} | ${promo.short_description || ''} | ${promo.title || ''}`;
 
-  // מזהה תבנית כמו "מחיר מנוי: 59 ₪ במקום 85 ₪" או "59 ₪ במקום 85 ₪"
   const pairMatch = combined.match(/(\d+(?:\.\d+)?)\s*₪\s*במקום\s*(\d+(?:\.\d+)?)\s*₪/);
   if (pairMatch) {
     return {
@@ -33,7 +32,6 @@ function extractPromoPricing(promo) {
     };
   }
 
-  // מזהה מחיר בודד כמו "מחיר מנוי: 59 ₪" או "59 ₪"
   const singleMatch = combined.match(/(\d+(?:\.\d+)?)\s*₪/);
   if (singleMatch) {
     return {
@@ -45,8 +43,8 @@ function extractPromoPricing(promo) {
   return { price: null, originalPrice: null };
 }
 
-export default function CheckoutScreen({ 
-  userWallet, availableBrands, clubsVersion = 0, onToggleLock, onConfirmPurchase 
+export default function CheckoutScreen({
+  userWallet, userPaymentMethods = [], availableBrands, clubsVersion = 0, onToggleLock, onConfirmPurchase
 }) {
   const [storeName, setStoreName] = useState('');
   const [selectedExactStore, setSelectedExactStore] = useState(null);
@@ -56,8 +54,10 @@ export default function CheckoutScreen({
   const [showDropdown, setShowDropdown] = useState(false);
 
   const [activeClubKeys, setActiveClubKeys] = useState([]);
+  const [paymentMethods, setPaymentMethods] = useState(userPaymentMethods || []);
   const [clubsDisplayMap, setClubsDisplayMap] = useState({});
-  const [allClubChains, setAllClubChains] = useState([]);
+  const [dbMatchedChains, setDbMatchedChains] = useState([]);
+  const [searchingChains, setSearchingChains] = useState(false);
   const [walletBenefits, setWalletBenefits] = useState([]);
   const [excludedClubIds, setExcludedClubIds] = useState([]);
   const [catalogPromotions, setCatalogPromotions] = useState([]);
@@ -71,13 +71,15 @@ export default function CheckoutScreen({
   const [receiptViewerUrl, setReceiptViewerUrl] = useState(null);
 
   const hasActiveClubs = activeClubKeys.length > 0;
+  const trimmedQuery = storeName.trim();
+  const hasMinSearchChars = trimmedQuery.length >= 3;
 
   useEffect(() => {
     let isMounted = true;
     async function loadUserClubContext() {
-      const [allClubs, userKeys] = await Promise.all([
+      const [allClubs, selected] = await Promise.all([
         fetchAllGlobalClubs(),
-        fetchUserActiveClubKeys(),
+        fetchUserSelectedClubs(),
       ]);
       if (!isMounted) return;
 
@@ -85,23 +87,54 @@ export default function CheckoutScreen({
       for (const c of allClubs) {
         map[c.club_key] = c.display_name;
       }
+      const keys = selected.clubKeys || [];
+      const methods = userPaymentMethods?.length > 0 ? userPaymentMethods : (selected.paymentMethods || []);
+
       setClubsDisplayMap(map);
-      setActiveClubKeys(userKeys);
-
-      if (userKeys.length === 0) {
-        setAllClubChains([]);
-        return;
-      }
-
-      const chains = await fetchAllActiveClubChains(false, userKeys);
-      if (isMounted) setAllClubChains(chains);
+      setActiveClubKeys(keys);
+      setPaymentMethods(methods);
     }
 
     loadUserClubContext();
     return () => {
       isMounted = false;
     };
-  }, [clubsVersion, userWallet]);
+  }, [clubsVersion, userWallet, userPaymentMethods]);
+
+  useEffect(() => {
+    const q = storeName.trim();
+    if (!hasActiveClubs || q.length < 3) {
+      setDbMatchedChains([]);
+      setSearchingChains(false);
+      return;
+    }
+
+    let cancelled = false;
+    setSearchingChains(true);
+
+    const timer = setTimeout(async () => {
+      try {
+        const matches = await searchClubChainsByQuery(q, activeClubKeys);
+        if (!cancelled) {
+          setDbMatchedChains(matches);
+        }
+      } catch (err) {
+        console.log('Error searching club chains:', err);
+        if (!cancelled) {
+          setDbMatchedChains([]);
+        }
+      } finally {
+        if (!cancelled) {
+          setSearchingChains(false);
+        }
+      }
+    }, 200);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [storeName, activeClubKeys, hasActiveClubs]);
 
   const resolveBrandNames = (rawBrands) => {
     if (!Array.isArray(rawBrands) || rawBrands.length === 0) return 'כללי / לא מוגדר';
@@ -151,12 +184,12 @@ export default function CheckoutScreen({
       }
     }
 
-    if (hasActiveClubs) {
-      for (const chainName of allClubChains) {
+    if (hasActiveClubs && hasMinSearchChars) {
+      for (const chainName of dbMatchedChains) {
         const cleanName = (chainName || '').trim();
         if (
           !cleanName ||
-          cleanName.length > 35 ||
+          cleanName.length > 50 ||
           /^(דגם|מארז|סט|כרטיס\s+ל)\s/i.test(cleanName) ||
           /מבית\s/i.test(cleanName)
         ) {
@@ -173,16 +206,18 @@ export default function CheckoutScreen({
       }
     }
 
-    for (const brand of availableBrands || []) {
-      const cleanName = (typeof brand === 'string' ? brand : brand?.name || '').trim();
-      if (!cleanName || cleanName === 'כללי') continue;
-      const key = cleanName.toLowerCase();
-      if (!storeMap.has(key)) {
-        storeMap.set(key, {
-          name: cleanName,
-          walletBalance: 0,
-          hasClub: false,
-        });
+    if (!hasMinSearchChars) {
+      for (const brand of availableBrands || []) {
+        const cleanName = (typeof brand === 'string' ? brand : brand?.name || '').trim();
+        if (!cleanName || cleanName === 'כללי') continue;
+        const key = cleanName.toLowerCase();
+        if (!storeMap.has(key)) {
+          storeMap.set(key, {
+            name: cleanName,
+            walletBalance: 0,
+            hasClub: false,
+          });
+        }
       }
     }
 
@@ -191,15 +226,15 @@ export default function CheckoutScreen({
       if (Boolean(b.hasClub) !== Boolean(a.hasClub)) return b.hasClub ? 1 : -1;
       return a.name.localeCompare(b.name, 'he');
     });
-  }, [userWallet, availableBrands, hasActiveClubs, allClubChains]);
+  }, [userWallet, availableBrands, hasActiveClubs, hasMinSearchChars, dbMatchedChains]);
 
   const filteredDropdownStores = useMemo(() => {
-    const q = storeName.trim().toLowerCase();
+    const q = trimmedQuery.toLowerCase();
     const list = !q
       ? relevantStores
       : relevantStores.filter((s) => s.name.toLowerCase().includes(q));
-    return list.slice(0, 60);
-  }, [relevantStores, storeName]);
+    return list.slice(0, q ? 150 : 80);
+  }, [relevantStores, trimmedQuery]);
 
   const promoClubOptions = useMemo(() => {
     const counts = new Map();
@@ -258,7 +293,7 @@ export default function CheckoutScreen({
     setLoadingClubData(true);
     try {
       const [wallets, promos] = await Promise.all([
-        findWalletPaymentBenefits(exactName, activeClubKeys),
+        findWalletPaymentBenefits(exactName, activeClubKeys, paymentMethods),
         findCatalogPromotions(exactName, activeClubKeys),
       ]);
       const enrichedWallets = wallets.map((w) => ({
@@ -420,7 +455,7 @@ export default function CheckoutScreen({
                   <Text style={[styles.walletName, item.isLocked && styles.lockedText]}>
                     {typeIcon} {item.name} {days < 0 ? '(⚠️ פג תוקף)' : days < 30 ? `(⚠️ עוד ${days} ימים)` : ''}
                   </Text>
-                  
+
                   <Text style={[styles.walletBalance, item.isLocked && styles.lockedText]}>
                     {item.type === 'CreditCard'
                       ? (item.discount > 0 ? `${item.discount}% הנחה` : 'אשראי')
@@ -435,8 +470,8 @@ export default function CheckoutScreen({
       </View>
 
       <View style={[styles.inputCard, { zIndex: 100 }]}>
-        <Text style={styles.label}>רשת / חנות (מתוך הרשתות עם יתרה או הטבה):</Text>
-        
+        <Text style={styles.label}>רשת / חנות (הקלד 3 אותיות לחיפוש במועדונים או בחר יתרה):</Text>
+
         <View style={{ position: 'relative', zIndex: 100 }}>
           <TextInput
             style={styles.input}
@@ -447,12 +482,19 @@ export default function CheckoutScreen({
               setSelectedExactStore(null);
               setShowDropdown(true);
             }}
-            placeholder="בחר רשת מהרשימה או הקלד לסינון..."
+            placeholder="הקלד לפחות 3 אותיות לחיפוש רשת..."
           />
 
           {showDropdown && (
             <View style={styles.dropdownContainer}>
-              {filteredDropdownStores.length > 0 ? (
+              {searchingChains ? (
+                <View style={styles.emptyDropdownBox}>
+                  <ActivityIndicator size="small" color="#0369A1" />
+                  <Text style={[styles.emptyDropdownText, { marginTop: 6 }]}>
+                    מחפש במועדונים הפעילים...
+                  </Text>
+                </View>
+              ) : filteredDropdownStores.length > 0 ? (
                 <ScrollView nestedScrollEnabled={true} style={{ maxHeight: 220 }} keyboardShouldPersistTaps="handled">
                   {filteredDropdownStores.map((store) => (
                     <TouchableOpacity
@@ -481,7 +523,9 @@ export default function CheckoutScreen({
               ) : (
                 <View style={styles.emptyDropdownBox}>
                   <Text style={styles.emptyDropdownText}>
-                    אין זיכויים או הטבות מועדון לרשת זו
+                    {hasActiveClubs && trimmedQuery.length > 0 && trimmedQuery.length < 3
+                      ? 'הקלד לפחות 3 אותיות לחיפוש רשתות במועדונים'
+                      : 'אין זיכויים או הטבות מועדון לרשת זו'}
                   </Text>
                   <TouchableOpacity
                     style={styles.closeDropdownLink}
@@ -534,6 +578,7 @@ export default function CheckoutScreen({
               </View>
               <Text style={styles.clubWalletSub}>
                 {clubsDisplayMap[benefit.club_source] || benefit.wallet_name}
+                {benefit.recommendedCardLabel ? ` • כרטיס: ${benefit.recommendedCardLabel}` : ''}
               </Text>
             </View>
           ))}
@@ -601,8 +646,8 @@ export default function CheckoutScreen({
               const receiptUrl = item.receiptImageUrl || fullWalletItem?.receiptImageUrl;
 
               return (
-                <View 
-                  key={index} 
+                <View
+                  key={index}
                   style={[styles.planItem, item.type === 'ClubWallet' && styles.clubPlanItem]}
                 >
                   <View style={styles.planItemHeader}>
@@ -613,6 +658,10 @@ export default function CheckoutScreen({
                       <Text style={styles.excludeBtnText}>🚫 אל תשתמש</Text>
                     </TouchableOpacity>
                   </View>
+
+                  {item.cardLabel && item.type === 'ClubWallet' ? (
+                    <Text style={styles.clubCardTargetText}>💳 כרטיס מומלץ לחיוב: {item.cardLabel}</Text>
+                  ) : null}
 
                   {item.daysLeft !== undefined && item.daysLeft < 30 && (
                     <Text style={styles.warningText}>⚠️ תו זה פג בעוד {item.daysLeft} ימים!</Text>
@@ -625,8 +674,8 @@ export default function CheckoutScreen({
                     {['Voucher', 'GiftCard', 'StoreCredit'].includes(item.type) ? (
                       <>
                         {barcodeCode ? (
-                          <TouchableOpacity 
-                            style={styles.showBarcodeCheckoutBtnFull} 
+                          <TouchableOpacity
+                            style={styles.showBarcodeCheckoutBtnFull}
                             onPress={() => openBarcodeModalForItem(item)}
                           >
                             <Text style={styles.showBarcodeCheckoutBtnFullText}>🔍 הצג ברקוד / קוד לקופה</Text>
@@ -634,8 +683,8 @@ export default function CheckoutScreen({
                         ) : null}
 
                         {receiptUrl ? (
-                          <TouchableOpacity 
-                            style={styles.showReceiptCheckoutBtnFull} 
+                          <TouchableOpacity
+                            style={styles.showReceiptCheckoutBtnFull}
                             onPress={() => setReceiptViewerUrl(receiptUrl)}
                           >
                             <Text style={styles.showReceiptCheckoutBtnFullText}>🧾 הצג צילום זיכוי פיזי לקופה</Text>
@@ -655,12 +704,13 @@ export default function CheckoutScreen({
                         </Text>
                         <Text style={styles.clubActionSub}>
                           תשלום בפועל בכרטיס: ₪{item.actualPay.toFixed(2)}
+                          {item.cardLabel ? ` • באמצעות ${item.cardLabel}` : ''}
                           {item.redimType ? ` • ${item.redimType}` : ''}
                         </Text>
                       </View>
                     ) : (
-                      <TouchableOpacity 
-                        style={styles.actionBtn} 
+                      <TouchableOpacity
+                        style={styles.actionBtn}
                         onPress={() => {
                           Keyboard.dismiss();
                           Alert.alert('Google / Apple Pay', `הפעלת NFC עבור ${item.name}`);
@@ -685,7 +735,7 @@ export default function CheckoutScreen({
 
       {hasActiveClubs && selectedExactStore && (loadingClubData || catalogPromotions.length > 0) && (
         <View style={styles.promoSection}>
-          <TouchableOpacity 
+          <TouchableOpacity
             style={styles.promoHeaderBtn}
             onPress={() => setShowPromotions(prev => !prev)}
           >
@@ -830,7 +880,6 @@ export default function CheckoutScreen({
         </View>
       )}
 
-      {/* מודאל הצגת ברקוד */}
       <Modal
         visible={barcodeModalVisible}
         animationType="fade"
@@ -868,7 +917,7 @@ export default function CheckoutScreen({
               </Text>
             )}
 
-            <TouchableOpacity 
+            <TouchableOpacity
               style={styles.closeBarcodeButton}
               onPress={() => setBarcodeModalVisible(false)}
             >
@@ -878,7 +927,6 @@ export default function CheckoutScreen({
         </View>
       </Modal>
 
-      {/* מודאל הצגת צילום זיכוי פיזי במסך מלא */}
       <Modal
         visible={Boolean(receiptViewerUrl)}
         transparent={true}
@@ -993,6 +1041,7 @@ const styles = StyleSheet.create({
   clubPlanItem: { borderColor: '#38BDF8', backgroundColor: '#F8FAFC' },
   planItemHeader: { flexDirection: 'row-reverse', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 },
   planName: { fontSize: 16, fontWeight: 'bold', textAlign: 'right', color: '#0F172A', flex: 1 },
+  clubCardTargetText: { fontSize: 13, fontWeight: 'bold', color: '#0369A1', textAlign: 'right', marginBottom: 4 },
   excludeBtn: { backgroundColor: '#FEE2E2', paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6, borderWidth: 1, borderColor: '#FCA5A5' },
   excludeBtnText: { color: '#991B1B', fontSize: 12, fontWeight: 'bold' },
   planAmount: { fontSize: 15, textAlign: 'right', color: '#475569', marginTop: 4 },

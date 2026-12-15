@@ -306,6 +306,34 @@ def _is_expired(expiry_str: str) -> bool:
         return False
 
 
+def classify_hot_benefit_type(
+    title: str,
+    val_text: str,
+    small_text: str,
+    desc_text: str,
+    free_text: str,
+    disc_pct_str: str,
+    charge_disc: str,
+) -> str:
+    combined = " ".join([title, val_text, small_text, desc_text, free_text]).strip()
+    try:
+        pct_num = float(disc_pct_str) if disc_pct_str else 0.0
+    except ValueError:
+        pct_num = 0.0
+
+    looks_like_promo = bool(
+        re.search(r"(^|\s)(מגוון|עד\s+\d+(?:\.\d+)?\s*%|\d+\s*₪\s*במקום)", combined)
+        or pct_num > 45
+    )
+    if looks_like_promo:
+        return "catalog"
+
+    if pct_num > 0 or charge_disc:
+        return "wallet"
+
+    return "catalog"
+
+
 def map_hot_to_club_benefits(items: list[dict]) -> list[dict]:
     rows = []
     seen_ids = set()
@@ -360,7 +388,15 @@ def map_hot_to_club_benefits(items: list[dict]) -> list[dict]:
             dict.fromkeys([p for p in [path_str, subcat, supplier_name, title] if p])
         )
 
-        benefit_type = "wallet" if (disc_pct or charge_disc) else "catalog"
+        benefit_type = classify_hot_benefit_type(
+            title=title,
+            val_text=val_text,
+            small_text=small_text,
+            desc_text=desc_text,
+            free_text=free_text,
+            disc_pct_str=disc_pct,
+            charge_disc=charge_disc,
+        )
         is_active = not _is_expired(expiry)
 
         rows.append({
@@ -382,7 +418,7 @@ def map_hot_to_club_benefits(items: list[dict]) -> list[dict]:
 
 def deactivate_stale_hot_benefits(client, active_ids: set[str], has_errors: bool, log=print) -> int:
     if has_errors:
-        log("⚠️ דילוג על כיבוי רשומות ישנות של hot: היו שגיאות בשליפה.")
+        log(" דילוג על כיבוי רשומות ישנות של hot: היו שגיאות בשליפה.")
         return 0
 
     res = (
@@ -398,7 +434,7 @@ def deactivate_stale_hot_benefits(client, active_ids: set[str], has_errors: bool
 
     if len(active_ids) < len(existing) * MIN_KEEP_RATIO:
         log(
-            f"⚠️ דילוג על כיבוי: נמצאו {len(active_ids)} רשומות לעומת {len(existing)} פעילות קיימות "
+            f" דילוג על כיבוי: נמצאו {len(active_ids)} רשומות לעומת {len(existing)} פעילות קיימות "
             f"(סף {int(MIN_KEEP_RATIO * 100)}%)."
         )
         return 0
@@ -414,15 +450,9 @@ def deactivate_stale_hot_benefits(client, active_ids: set[str], has_errors: bool
         deactivated += len(chunk)
 
     if deactivated > 0:
-        log(f"🔕 סומנו כלא אקטיביות (is_active = false): {deactivated} הטבות שהוסרו מ-hot")
+        log(f" סומנו כלא אקטיביות (is_active = false): {deactivated} הטבות שהוסרו מ-hot")
     return deactivated
 
-    if not items:
-            print("⚠️ לא נאספו הטבות כלל (ייתכן חסימת רשת/WAF מהסביבה הנוכחית). מדלג על עדכון ה-DB.")
-            return 2
-
-        if sync_db:
-            sync_hot_to_supabase(items, has_errors=bool(failed_calls))
 
 def sync_hot_to_supabase(items: list[dict], has_errors: bool = False, log=print):
     client = get_supabase_client()
@@ -434,7 +464,7 @@ def sync_hot_to_supabase(items: list[dict], has_errors: bool = False, log=print)
         chunk = rows[i:i + DB_BATCH_SIZE]
         client.table("club_benefits").upsert(chunk, on_conflict="external_id").execute()
         if (i // DB_BATCH_SIZE + 1) % 25 == 0 or i + DB_BATCH_SIZE >= len(rows):
-            log(f"  💾 הועלו {min(i + DB_BATCH_SIZE, len(rows))} / {len(rows)} שורות ל-club_benefits...")
+            log(f"  [DB] הועלו {min(i + DB_BATCH_SIZE, len(rows))} / {len(rows)} שורות ל-club_benefits...")
 
     active_ids = {r["external_id"] for r in rows}
     deactivated = deactivate_stale_hot_benefits(client, active_ids, has_errors, log=log)
@@ -452,9 +482,9 @@ def sync_hot_to_supabase(items: list[dict], has_errors: bool = False, log=print)
         .execute()
     )
     if not res.data:
-        log(f"⚠️ אזהרה: לא נמצאה שורה עם club_key='{CLUB_SOURCE}' בטבלת global_clubs.")
+        log(f" אזהרה: לא נמצאה שורה עם club_key='{CLUB_SOURCE}' בטבלת global_clubs.")
 
-    log(f"✅ סנכרון hot הושלם: {active_count} הטבות פעילות ({len(rows)} סה\"כ עובדו, {deactivated} כובו).")
+    log(f" סנכרון hot הושלם: {active_count} הטבות פעילות ({len(rows)} סה\"כ עובדו, {deactivated} כובו).")
 
 
 def main():
@@ -495,6 +525,10 @@ def main():
         print(msg)
     else:
         items = sorted_items
+
+    if not items:
+        print("⚠️ לא נאספו הטבות כלל. מדלג על עדכון ה-DB.")
+        return 2
 
     if sync_db:
         sync_hot_to_supabase(items, has_errors=bool(failed_calls))
