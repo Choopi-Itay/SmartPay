@@ -164,7 +164,10 @@ SmartPay/
   - `clubIngestionService.js` עודכן מ-`hitechzone` ל-`htzone` (ה-alias ב-`clubBenefits.js` נשמר לתאימות לאחור).
   - הועברו **2** השורות הפעילות ב-`club_brand_rules` (`סופר-פארם` 7%, `קסטרו` 15%) אל `htzone`, תוקן `display_name` / `card_nickname` ל-`הייטקזון (Hi-Tech Zone)`, ונמחקו הכפילויות `hitechzone` ו-`hot_consumer_club`. אומת בקריאה בלבד (`0` הפניות ישנות, `2` על `htzone`).
 - [ ] **הגדרות `isracard` ב-CI ושיפור `htzone`:** החלטה אם להוסיף Workflow ייעודי ל-`isracard_cards.py` והמשך שיפור פרסור מחירי חברים ב-`htzone`.
-- [ ] **בדיקה חיה במכשיר:** הרצת `npx expo start -c` ובדיקה אינטראקטיבית של זרימת הוספה/עריכה של כרטיס והמלצת קופה על רשת עם הנחת מעמד חיוב של `hot`.
+- [ ] **בדיקה חיה במכשיר:** הרצת `npx expo start -c --tunnel` ובדיקה חזותית/אינטראקטיבית של הוספה/עריכה/מחיקה של כרטיס ב-`WalletScreen` והמלצת קופה על רשת עם הנחת מעמד חיוב של `hot` (הבדיקה הלוגית ב-Node עברה `7/7`).
+- [x] **בדיקת `brand_id` (`6b838f91-5aad-4289-9124-7fdca344f2b7`) ותיקון חיתוך 1,000 שורות ב-`fetchBrands` (26.12.2026):**
+  - אומת ש-`6b838f91-5aad-4289-9124-7fdca344f2b7` **אינו** יתום — הוא קיים ב-`brands` (`name: 'אי פוסט'`), וכל `item_brands` (`6` שורות) תקינות (`0` יתומים).
+  - הבדיקה חשפה באג אמיתי ב-[walletService.js](file:///c:/Users/User/SmartPay/src/services/walletService.js): `fetchBrands()` לא עשה pagination, ולכן בגלל מגבלת 1,000 השורות של PostgREST הוא חתך `124` מותגים מתוך `1,124` (כל מה שאחרי `'קפה לוגאנו'`). נוספה pagination עם `.range()`.
 
 ---
 

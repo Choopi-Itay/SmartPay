@@ -25,13 +25,25 @@ const mapWalletRow = (item) => {
 
 export const fetchBrands = async () => {
   if (!supabase) return [];
-  const { data, error } = await supabase
-    .from('brands')
-    .select('id, name')
-    .order('name', { ascending: true });
 
-  if (error) throw error;
-  return data || [];
+  const PAGE_SIZE = 1000;
+  const allBrands = [];
+
+  for (let from = 0; ; from += PAGE_SIZE) {
+    const { data, error } = await supabase
+      .from('brands')
+      .select('id, name')
+      .order('name', { ascending: true })
+      .range(from, from + PAGE_SIZE - 1);
+
+    if (error) throw error;
+    if (!Array.isArray(data) || data.length === 0) break;
+
+    allBrands.push(...data);
+    if (data.length < PAGE_SIZE) break;
+  }
+
+  return allBrands;
 };
 
 export const fetchWalletItems = async () => {
