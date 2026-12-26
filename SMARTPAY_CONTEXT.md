@@ -127,8 +127,8 @@ SmartPay/
 | `global_clubs` | קטלוג מועדונים ומנפיקי כרטיסים | `id`, `club_key`, `display_name`, `synced_items_count`, `last_sync_status`, `last_synced_at` |
 | `user_payment_methods` | אמצעי תשלום ומועדונים בארנק המשתמש | `id`, `user_id`, `method_type` (`credit_card` / `club_membership`), `club_id`, `issuer_club_id`, `last_4_digits`, `card_nickname`, `created_at` |
 | `club_benefits` | מאגר הטבות מאוחד (החליף את הטבלאות הנפרדות הישנות) | `id`, `external_id`, `club_source`, `benefit_type` (`wallet` / `catalog`), `is_active`, `title`, `supplier_name`, `short_description`, `description`, `terms_of_use`, `search_keywords`, `url`, `discount_percent` |
-| `wallet_shares` / `item_shares` | שיתוף ארנק מלא או פריט בודד | `id`, `owner_id`, `owner_email`, `shared_with_email`, `item_id` |
-| `missing_club_reports` | דיווחים על מועדונים חסרים | `id`, `user_id`, `club_name`, `notes` |
+| `wallet_shares` / `voucher_shares` | שיתוף ארנק מלא או פריט בודד | `id`, `owner_id`, `owner_email`, `shared_with_email`, `item_id` |
+| `missing_clubs` | דיווחים על מועדונים חסרים | `id`, `user_id`, `club_name`, `notes` |
 | RPC: `deduct_wallet_item_balance` | קיזוז יתרת פריט בקופה | `p_item_id`, `p_amount`, `p_brand_name`, `p_notes` |
 
 > **הערת DB עבור `hot`:** ב-`club_benefits` הושלמה בעבר אוכלוסיית `discount_percent` ב-`6,726` מתוך `6,743` שורות `wallet` של `hot`, והופעל טריגר `BEFORE INSERT OR UPDATE` לחילוץ אוטומטי. `scripts/hot_club.py` עדיין אינו שולח `discount_percent` מפורשות ב-payload (ראה סעיף 6).

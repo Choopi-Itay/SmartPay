@@ -437,6 +437,8 @@ export async function searchClubChainsByQuery(query, activeClubKeys = null) {
     .eq('is_active', true)
     .in('club_source', keysToUse)
     .or(`supplier_name.ilike.%${cleanQuery}%,title.ilike.%${cleanQuery}%`)
+    .order('supplier_name', { ascending: true, nullsFirst: false })
+    .order('id', { ascending: true })
     .limit(100);
 
   if (error || !Array.isArray(data)) {
@@ -465,21 +467,28 @@ export async function fetchAllActiveClubChains(forceRefresh = false, activeClubK
     return cached.chains;
   }
 
-  const { data, error } = await supabase
-    .from('club_benefits')
-    .select('supplier_name, title')
-    .eq('is_active', true)
-    .in('club_source', keysToUse)
-    .limit(1500);
-
-  if (error || !Array.isArray(data)) {
-    if (error) console.warn('[clubBenefits] fetchAllActiveClubChains error:', error.message);
-    return cached?.chains || [];
-  }
-
+  const PAGE_SIZE = 1000;
   const canonicalMap = new Map();
-  for (const row of data) {
-    if (row.supplier_name) addChainCandidate(canonicalMap, row.supplier_name, true);
+
+  for (let from = 0; ; from += PAGE_SIZE) {
+    const { data, error } = await supabase
+      .from('club_benefits')
+      .select('id, supplier_name, title')
+      .eq('is_active', true)
+      .in('club_source', keysToUse)
+      .order('id', { ascending: true })
+      .range(from, from + PAGE_SIZE - 1);
+
+    if (error || !Array.isArray(data)) {
+      if (error) console.warn('[clubBenefits] fetchAllActiveClubChains error:', error.message);
+      return cached?.chains || [];
+    }
+
+    for (const row of data) {
+      if (row.supplier_name) addChainCandidate(canonicalMap, row.supplier_name, true);
+    }
+
+    if (data.length < PAGE_SIZE) break;
   }
 
   const chains = Array.from(canonicalMap.values()).map((item) => item.name);
@@ -504,6 +513,8 @@ export async function findWalletPaymentBenefits(storeName, activeClubKeys = null
       .eq('benefit_type', 'wallet')
       .in('club_source', keysToUse)
       .or(`supplier_name.ilike.%${cleanStore}%,title.ilike.%${cleanStore}%,search_keywords.ilike.%${cleanStore}%`)
+      .order('discount_percent', { ascending: false, nullsFirst: false })
+      .order('id', { ascending: true })
       .limit(60),
   ]);
 
@@ -572,6 +583,8 @@ export async function findCatalogPromotions(storeName, activeClubKeys = null) {
     .eq('benefit_type', 'catalog')
     .in('club_source', keysToUse)
     .or(`supplier_name.ilike.%${cleanStore}%,title.ilike.%${cleanStore}%,search_keywords.ilike.%${cleanStore}%`)
+    .order('supplier_name', { ascending: true, nullsFirst: false })
+    .order('id', { ascending: true })
     .limit(40);
 
   if (error || !Array.isArray(data)) {
