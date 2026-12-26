@@ -164,6 +164,11 @@ SmartPay/
   - `clubIngestionService.js` עודכן מ-`hitechzone` ל-`htzone` (ה-alias ב-`clubBenefits.js` נשמר לתאימות לאחור).
   - הועברו **2** השורות הפעילות ב-`club_brand_rules` (`סופר-פארם` 7%, `קסטרו` 15%) אל `htzone`, תוקן `display_name` / `card_nickname` ל-`הייטקזון (Hi-Tech Zone)`, ונמחקו הכפילויות `hitechzone` ו-`hot_consumer_club`. אומת בקריאה בלבד (`0` הפניות ישנות, `2` על `htzone`).
 - [ ] **הגדרות `isracard` ב-CI ושיפור `htzone`:** החלטה אם להוסיף Workflow ייעודי ל-`isracard_cards.py` והמשך שיפור פרסור מחירי חברים ב-`htzone`.
+- [x] **הקשחת `deactivate_stale_hot_benefits` ב-[hot_club.py](file:///c:/Users/User/SmartPay/scripts/hot_club.py) ו-Dry-Run חי (26.12.2026):**
+  - נוספו `fetch_existing_active_hot_ids` (pagination דטרמיניסטי עם `.order("id").range(...)`), השוואת `is_active = True` בלבד, הגנת `incomplete` (`bool(queue)`), ודגל `--dry-run-deactivate`.
+  - תוצאת dry-run חי (ללא כתיבה ל-DB): נסרקו **`7,265`** הטבות (`101` קטגוריות, `failed_calls = 0`), נותרו **`32`** קטגוריות בתור (`MAX_CATEGORY_REQUESTS = 600`) → **הכיבוי נחסם כמתוכנן ע"י `incomplete`**.
+  - נתון אבחוני (ללא `incomplete`, עדיין `dry_run`): `7,355` פעילות ב-DB מול `7,265` בסריקה (`98.8%`), **`90`** מועמדות לכיבוי (חלקן פגות תוקף וחלקן עם תוקף עתידי / ללא תוקף).
+- [ ] **הגדלת `MAX_CATEGORY_REQUESTS` ב-[hot_club.py](file:///c:/Users/User/SmartPay/scripts/hot_club.py):** לבחון העלאה מ-`600` (למשל ל-`900`, במסגרת `timeout-minutes: 45` ב-`sync-hot.yml`) כדי שכל התור יסתיים (`בתור 0`) וכיבוי `stale` יוכל לרוץ בבטיחות מלאה.
 - [ ] **בדיקה חיה במכשיר:** הרצת `npx expo start -c --tunnel` ובדיקה חזותית/אינטראקטיבית של הוספה/עריכה/מחיקה של כרטיס ב-`WalletScreen` והמלצת קופה על רשת עם הנחת מעמד חיוב של `hot` (הבדיקה הלוגית ב-Node עברה `7/7`).
 - [x] **בדיקת `brand_id` (`6b838f91-5aad-4289-9124-7fdca344f2b7`) ותיקון חיתוך 1,000 שורות ב-`fetchBrands` (26.12.2026):**
   - אומת ש-`6b838f91-5aad-4289-9124-7fdca344f2b7` **אינו** יתום — הוא קיים ב-`brands` (`name: 'אי פוסט'`), וכל `item_brands` (`6` שורות) תקינות (`0` יתומים).

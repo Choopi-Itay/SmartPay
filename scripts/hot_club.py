@@ -181,7 +181,7 @@ def crawl(post, on_checkpoint=None, log=print):
     except KeyboardInterrupt:
         log("\nהסריקה הופסקה ידנית — שומר את הנתונים שנאספו עד כה...")
 
-    return benefits, sorted(seen_cats), failed_calls
+    return benefits, sorted(seen_cats), failed_calls, bool(queue)
 
 
 # ---------- נרמול ----------
@@ -451,31 +451,71 @@ def map_hot_to_club_benefits(items: list[dict]) -> list[dict]:
     return rows
 
 
-def deactivate_stale_hot_benefits(client, active_ids: set[str], has_errors: bool, log=print) -> int:
+def fetch_existing_active_hot_ids(client, page_size: int = 1000) -> list[str]:
+    """שולף באופן דטרמיניסטי את כל ה-external_id הפעילים של hot עם pagination."""
+    existing: list[str] = []
+    seen: set[str] = set()
+    offset = 0
+    while True:
+        res = (
+            client.table("club_benefits")
+            .select("id, external_id")
+            .eq("club_source", CLUB_SOURCE)
+            .eq("is_active", True)
+            .order("id")
+            .range(offset, offset + page_size - 1)
+            .execute()
+        )
+        batch = res.data or []
+        for row in batch:
+            eid = row.get("external_id")
+            if eid and eid not in seen:
+                seen.add(eid)
+                existing.append(eid)
+        if len(batch) < page_size:
+            break
+        offset += page_size
+    return existing
+
+
+def deactivate_stale_hot_benefits(
+    client,
+    active_ids: set[str],
+    has_errors: bool,
+    incomplete: bool = False,
+    dry_run: bool = False,
+    log=print,
+) -> int:
     if has_errors:
         log(" דילוג על כיבוי רשומות ישנות של hot: היו שגיאות בשליפה.")
         return 0
-
-    res = (
-        client.table("club_benefits")
-        .select("external_id")
-        .eq("club_source", CLUB_SOURCE)
-        .eq("is_active", True)
-        .execute()
-    )
-    existing = [r.get("external_id") for r in (res.data or []) if r.get("external_id")]
-    if not existing:
+    if incomplete:
+        log(" דילוג על כיבוי רשומות ישנות של hot: הסריקה לא הושלמה (נותרו קטגוריות בתור).")
         return 0
 
+    existing = fetch_existing_active_hot_ids(client)
+    if not existing:
+        log(" [stale] לא נמצאו רשומות פעילות קיימות של hot ב-DB.")
+        return 0
+
+    ratio = len(active_ids) / len(existing)
     if len(active_ids) < len(existing) * MIN_KEEP_RATIO:
         log(
-            f" דילוג על כיבוי: נמצאו {len(active_ids)} רשומות לעומת {len(existing)} פעילות קיימות "
-            f"(סף {int(MIN_KEEP_RATIO * 100)}%)."
+            f" דילוג על כיבוי: נמצאו {len(active_ids)} פעילות לעומת {len(existing)} פעילות קיימות "
+            f"(יחס {ratio:.1%}, סף {int(MIN_KEEP_RATIO * 100)}%)."
         )
         return 0
 
     stale_ids = [eid for eid in existing if eid not in active_ids]
+    log(
+        f" [stale] פעילות קיימות ב-DB: {len(existing)} | פעילות בסריקה: {len(active_ids)} "
+        f"(יחס {ratio:.1%}) | מועמדות לכיבוי: {len(stale_ids)}"
+    )
     if not stale_ids:
+        return 0
+
+    if dry_run:
+        log(f" [DRY-RUN] לא בוצע כיבוי. דוגמה (עד 15): {stale_ids[:15]}")
         return 0
 
     deactivated = 0
@@ -489,7 +529,13 @@ def deactivate_stale_hot_benefits(client, active_ids: set[str], has_errors: bool
     return deactivated
 
 
-def sync_hot_to_supabase(items: list[dict], has_errors: bool = False, log=print):
+def sync_hot_to_supabase(
+    items: list[dict],
+    has_errors: bool = False,
+    incomplete: bool = False,
+    dry_run_deactivate: bool = False,
+    log=print,
+):
     client = get_supabase_client()
     rows = map_hot_to_club_benefits(items)
     if not rows:
@@ -511,9 +557,17 @@ def sync_hot_to_supabase(items: list[dict], has_errors: bool = False, log=print)
         f"{len(rows_without_pct)} שורות ללא אחוז (ללא דריסת ערכים קיימים)."
     )
 
-    active_ids = {r["external_id"] for r in rows}
-    deactivated = deactivate_stale_hot_benefits(client, active_ids, has_errors, log=log)
-    active_count = sum(1 for r in rows if r["is_active"])
+    # משווים רק רשומות פעילות (is_active=True) מול רשומות פעילות קיימות ב-DB
+    active_ids = {r["external_id"] for r in rows if r["is_active"]}
+    deactivated = deactivate_stale_hot_benefits(
+        client,
+        active_ids,
+        has_errors=has_errors,
+        incomplete=incomplete,
+        dry_run=dry_run_deactivate,
+        log=log,
+    )
+    active_count = len(active_ids)
 
     now_iso = datetime.now(timezone.utc).isoformat()
     res = (
@@ -536,6 +590,7 @@ def main():
     use_browser = "--browser" in sys.argv
     write_files = "--no-files" not in sys.argv
     sync_db = "--no-db" not in sys.argv
+    dry_run_deactivate = "--dry-run-deactivate" in sys.argv
 
     post, close = make_post_browser() if use_browser else make_post_requests()
 
@@ -545,7 +600,7 @@ def main():
             print(f"--- שמירת ביניים: {len(ben)} הטבות ייחודיות ---")
 
     try:
-        benefits, cats, failed_calls = crawl(post, on_checkpoint=checkpoint)
+        benefits, cats, failed_calls, has_remaining_queue = crawl(post, on_checkpoint=checkpoint)
     except Exception as e:
         print("נכשל:", e)
         if not use_browser:
@@ -553,6 +608,9 @@ def main():
         return 3
     finally:
         close()
+
+    if has_remaining_queue:
+        print(" אזהרה: הסריקה נעצרה כשעדיין נותרו קטגוריות בתור (incomplete).")
 
     sorted_items = sorted((normalize(b) for b in benefits.values()), key=lambda x: (x["path"], x["title"]))
     if write_files:
@@ -576,7 +634,12 @@ def main():
         return 2
 
     if sync_db:
-        sync_hot_to_supabase(items, has_errors=bool(failed_calls))
+        sync_hot_to_supabase(
+            items,
+            has_errors=bool(failed_calls),
+            incomplete=has_remaining_queue,
+            dry_run_deactivate=dry_run_deactivate,
+        )
 
     return 0
 
