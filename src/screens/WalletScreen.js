@@ -33,6 +33,7 @@ import {
   fetchUserSelectedClubs,
   setUserClubMembership,
   addUserPaymentMethod,
+  updateUserPaymentMethod,
   removeUserPaymentMethod,
 } from '../services/clubBenefits';
 
@@ -104,13 +105,15 @@ export default function WalletScreen({
   // מצב מועדוני צרכנות וכרטיסי אשראי דינמיים
   const [globalClubs, setGlobalClubs] = useState([]);
   const [selectedClubIds, setSelectedClubIds] = useState([]);
+  const [linkedCardClubIds, setLinkedCardClubIds] = useState([]);
   const [paymentMethods, setPaymentMethods] = useState([]);
   const [loadingClubs, setLoadingClubs] = useState(false);
   const [togglingClubId, setTogglingClubId] = useState(null);
   const [showAllClubs, setShowAllClubs] = useState(false);
 
-  // מודאל הוספת כרטיס אשראי ספציפי (מנפיק + מועדון משויך + 4 ספרות)
+  // מודאל הוספה/עריכה של כרטיס אשראי ספציפי (מנפיק + מועדון משויך + 4 ספרות)
   const [cardModalVisible, setCardModalVisible] = useState(false);
+  const [editingCardId, setEditingCardId] = useState(null);
   const [selectedIssuerId, setSelectedIssuerId] = useState(null);
   const [selectedLinkedClubId, setSelectedLinkedClubId] = useState(null);
   const [last4Digits, setLast4Digits] = useState('');
@@ -158,10 +161,12 @@ export default function WalletScreen({
       ]);
       setGlobalClubs(clubs);
       setPaymentMethods(selected.paymentMethods || []);
+      setLinkedCardClubIds(selected.linkedCardClubIds || []);
 
       if (
         allowSeed &&
-        selected.clubIds.length === 0 &&
+        (selected.clubIds || []).length === 0 &&
+        (selected.paymentMethods || []).length === 0 &&
         !hasAutoSeededInitialClubs &&
         currentUser?.id &&
         (userWallet || []).length === 0
@@ -174,16 +179,16 @@ export default function WalletScreen({
           await Promise.all(
             activeByDefault.map((c) => setUserClubMembership(c.id, true).catch(() => null))
           );
-          const seededIds = activeByDefault.map((c) => c.id);
-          setSelectedClubIds(seededIds);
           const refreshed = await fetchUserSelectedClubs();
+          setSelectedClubIds(refreshed.clubIds || []);
+          setLinkedCardClubIds(refreshed.linkedCardClubIds || []);
           setPaymentMethods(refreshed.paymentMethods || []);
           if (onClubsChanged) onClubsChanged();
           return;
         }
       }
 
-      setSelectedClubIds(selected.clubIds);
+      setSelectedClubIds(selected.clubIds || []);
     } catch (err) {
       console.log('Error loading user clubs:', err);
     } finally {
@@ -204,6 +209,8 @@ export default function WalletScreen({
     try {
       await setUserClubMembership(club.id, nextSelected);
       const refreshed = await fetchUserSelectedClubs();
+      setSelectedClubIds(refreshed.clubIds || []);
+      setLinkedCardClubIds(refreshed.linkedCardClubIds || []);
       setPaymentMethods(refreshed.paymentMethods || []);
       if (onClubsChanged) onClubsChanged();
     } catch (err) {
@@ -232,10 +239,20 @@ export default function WalletScreen({
   );
 
   const openAddCardModal = () => {
+    setEditingCardId(null);
     setSelectedIssuerId(issuerClubs[0]?.id || null);
     setSelectedLinkedClubId(null);
     setLast4Digits('');
     setCardNickname('');
+    setCardModalVisible(true);
+  };
+
+  const openEditCardModal = (card) => {
+    setEditingCardId(card.id);
+    setSelectedIssuerId(card.issuer_club_id || issuerClubs[0]?.id || null);
+    setSelectedLinkedClubId(card.club_id || null);
+    setLast4Digits(card.last_4_digits || '');
+    setCardNickname(card.card_nickname || '');
     setCardModalVisible(true);
   };
 
@@ -250,16 +267,23 @@ export default function WalletScreen({
       return;
     }
 
+    const payload = {
+      method_type: 'credit_card',
+      issuer_club_id: selectedIssuerId,
+      club_id: selectedLinkedClubId || null,
+      last_4_digits: clean4 || null,
+      card_nickname: cardNickname.trim() || null,
+    };
+
     setSavingCard(true);
     try {
-      await addUserPaymentMethod({
-        methodType: 'credit_card',
-        issuerClubId: selectedIssuerId,
-        clubId: selectedLinkedClubId || null,
-        last4Digits: clean4 || null,
-        cardNickname: cardNickname.trim() || undefined,
-      });
+      if (editingCardId) {
+        await updateUserPaymentMethod(editingCardId, payload);
+      } else {
+        await addUserPaymentMethod(payload);
+      }
       setCardModalVisible(false);
+      setEditingCardId(null);
       await loadUserClubs(false);
       if (onClubsChanged) await onClubsChanged();
     } catch (err) {
@@ -269,14 +293,27 @@ export default function WalletScreen({
     }
   };
 
-  const handleDeletePaymentMethod = async (methodId) => {
-    try {
-      await removeUserPaymentMethod(methodId);
-      await loadUserClubs(false);
-      if (onClubsChanged) await onClubsChanged();
-    } catch (err) {
-      Alert.alert('שגיאה', err?.message || 'לא ניתן להסיר את הכרטיס');
-    }
+  const handleDeletePaymentMethod = (card) => {
+    Alert.alert(
+      'הסרת כרטיס',
+      `להסיר את "${card.displayLabel}" מהארנק?`,
+      [
+        { text: 'ביטול', style: 'cancel' },
+        {
+          text: 'הסר',
+          style: 'destructive',
+          onPress: async () => {
+            try {
+              await removeUserPaymentMethod(card.id);
+              await loadUserClubs(false);
+              if (onClubsChanged) await onClubsChanged();
+            } catch (err) {
+              Alert.alert('שגיאה', err?.message || 'לא ניתן להסיר את הכרטיס');
+            }
+          },
+        },
+      ]
+    );
   };
 
   const loadShares = async () => {
@@ -929,12 +966,20 @@ export default function WalletScreen({
         ) : (
           creditCardsList.map((card) => (
             <View key={card.id} style={styles.specificCardRow}>
-              <TouchableOpacity
-                style={styles.removeCardMiniBtn}
-                onPress={() => handleDeletePaymentMethod(card.id)}
-              >
-                <Text style={styles.removeCardMiniText}>🗑️</Text>
-              </TouchableOpacity>
+              <View style={styles.cardRowActions}>
+                <TouchableOpacity
+                  style={styles.removeCardMiniBtn}
+                  onPress={() => handleDeletePaymentMethod(card)}
+                >
+                  <Text style={styles.removeCardMiniText}>🗑️</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.removeCardMiniBtn}
+                  onPress={() => openEditCardModal(card)}
+                >
+                  <Text style={styles.removeCardMiniText}>✏️</Text>
+                </TouchableOpacity>
+              </View>
               <View style={{ flex: 1 }}>
                 <Text style={styles.specificCardTitle}>{card.displayLabel}</Text>
                 <Text style={styles.specificCardMeta}>
@@ -976,6 +1021,7 @@ export default function WalletScreen({
             <View style={styles.clubsChipsGrid}>
               {visibleClubsList.map((club) => {
                 const isSelected = selectedClubIds.includes(club.id);
+                const isLinkedToCard = linkedCardClubIds.includes(club.id);
                 const hasLiveData =
                   Number(club.synced_items_count || 0) > 0 || club.club_key === 'histadrut';
 
@@ -984,8 +1030,8 @@ export default function WalletScreen({
                     key={club.id}
                     style={[
                       styles.clubSelectorChip,
-                      isSelected && styles.clubSelectorChipActive,
-                      !isSelected && !hasLiveData && styles.clubSelectorChipPending,
+                      (isSelected || isLinkedToCard) && styles.clubSelectorChipActive,
+                      !isSelected && !isLinkedToCard && !hasLiveData && styles.clubSelectorChipPending,
                     ]}
                     onPress={() => handleToggleClub(club)}
                     disabled={togglingClubId === club.id}
@@ -993,13 +1039,13 @@ export default function WalletScreen({
                     <Text
                       style={[
                         styles.clubSelectorChipText,
-                        isSelected && styles.clubSelectorChipTextActive,
-                        !isSelected && !hasLiveData && styles.clubSelectorChipTextPending,
+                        (isSelected || isLinkedToCard) && styles.clubSelectorChipTextActive,
+                        !isSelected && !isLinkedToCard && !hasLiveData && styles.clubSelectorChipTextPending,
                       ]}
                     >
-                      {isSelected ? '✓ ' : '+ '}
+                      {isSelected ? '✓ ' : isLinkedToCard ? '💳 ' : '+ '}
                       {club.display_name}
-                      {!hasLiveData && !isSelected ? ' (בקרוב)' : ''}
+                      {!hasLiveData && !isSelected && !isLinkedToCard ? ' (בקרוב)' : ''}
                     </Text>
                   </TouchableOpacity>
                 );
@@ -1261,7 +1307,9 @@ export default function WalletScreen({
       >
         <View style={styles.modalOverlay}>
           <View style={styles.modalContent}>
-            <Text style={styles.modalTitle}>💳 הוספת כרטיס אשראי</Text>
+            <Text style={styles.modalTitle}>
+              {editingCardId ? '✏️ עריכת כרטיס אשראי' : '💳 הוספת כרטיס אשראי'}
+            </Text>
             <ScrollView contentContainerStyle={{ paddingBottom: 20 }} keyboardShouldPersistTaps="handled">
               <Text style={styles.label}>מנפיק הכרטיס</Text>
               <View style={styles.clubsChipsGrid}>
@@ -2213,6 +2261,10 @@ const styles = StyleSheet.create({
     color: '#475569',
     textAlign: 'right',
     marginTop: 2,
+  },
+  cardRowActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
   },
   removeCardMiniBtn: {
     padding: 6,

@@ -79,7 +79,7 @@ export async function fetchAllGlobalClubs(forceRefresh = false) {
 
   const { data, error } = await supabase
     .from('global_clubs')
-    .select('id, club_key, display_name')
+    .select('id, club_key, display_name, club_type, synced_items_count')
     .order('display_name', { ascending: true });
 
   if (error || !Array.isArray(data)) {
@@ -92,6 +92,56 @@ export async function fetchAllGlobalClubs(forceRefresh = false) {
   return data;
 }
 
+const PAYMENT_METHOD_SELECT = `
+  id,
+  user_id,
+  method_type,
+  club_id,
+  issuer_club_id,
+  last_4_digits,
+  card_nickname,
+  created_at,
+  club:club_id (id, club_key, display_name, club_type),
+  issuer_club:issuer_club_id (id, club_key, display_name, club_type)
+`;
+
+function formatPaymentMethod(row) {
+  if (!row) return null;
+
+  const clubKey = row.club?.club_key || row.club_key || null;
+  const issuerKey = row.issuer_club?.club_key || row.issuer_club_key || null;
+  const clubDisplayName = row.club?.display_name || row.club_display_name || row.club_name || null;
+  const issuerDisplayName = row.issuer_club?.display_name || row.issuer_club_display_name || row.issuer_name || null;
+  const last4 = row.last_4_digits ? String(row.last_4_digits).replace(/\D/g, '').slice(-4) : null;
+
+  const fallbackLabel =
+    row.method_type === 'credit_card'
+      ? [issuerDisplayName, clubDisplayName].filter(Boolean).join(' — ') || 'כרטיס אשראי'
+      : clubDisplayName || 'חברות מועדון';
+
+  const baseLabel = (row.card_nickname || '').trim() || fallbackLabel;
+  const hasLast4Already = last4 && baseLabel.includes(last4);
+  const displayLabel = last4 && !hasLast4Already ? `${baseLabel} (${last4})` : baseLabel;
+
+  return {
+    ...row,
+    last_4_digits: last4 || null,
+    club_key: clubKey,
+    club_display_name: clubDisplayName,
+    club_name: clubDisplayName,
+    issuer_club_key: issuerKey,
+    issuer_club_display_name: issuerDisplayName,
+    issuer_name: issuerDisplayName,
+    displayLabel,
+  };
+}
+
+function buildDefaultCardNickname(clubs = [], issuerClubId = null, clubId = null) {
+  const issuer = clubs.find((c) => String(c.id) === String(issuerClubId));
+  const club = clubs.find((c) => String(c.id) === String(clubId));
+  return [issuer?.display_name, club?.display_name].filter(Boolean).join(' — ') || null;
+}
+
 export async function fetchUserPaymentMethods() {
   const { data: authData } = await supabase.auth.getUser();
   const userId = authData?.user?.id;
@@ -99,31 +149,16 @@ export async function fetchUserPaymentMethods() {
 
   const { data, error } = await supabase
     .from('user_payment_methods')
-    .select(`
-      id,
-      user_id,
-      method_type,
-      club_id,
-      issuer_club_id,
-      last_4_digits,
-      card_nickname,
-      club:club_id (id, club_key, display_name),
-      issuer_club:issuer_club_id (id, club_key, display_name)
-    `)
-    .eq('user_id', userId);
+    .select(PAYMENT_METHOD_SELECT)
+    .eq('user_id', userId)
+    .order('created_at', { ascending: true });
 
   if (error || !Array.isArray(data)) {
     if (error) console.warn('[clubBenefits] fetchUserPaymentMethods error:', error.message);
     return [];
   }
 
-  return data.map((row) => ({
-    ...row,
-    club_key: row.club?.club_key || null,
-    club_display_name: row.club?.display_name || null,
-    issuer_club_key: row.issuer_club?.club_key || null,
-    issuer_club_display_name: row.issuer_club?.display_name || null,
-  }));
+  return data.map(formatPaymentMethod).filter(Boolean);
 }
 
 export async function fetchUserActiveClubKeys() {
@@ -144,17 +179,83 @@ export async function fetchUserSelectedClubs() {
     fetchUserPaymentMethods(),
   ]);
 
+  const membershipClubIds = new Set();
+  const linkedCardClubIds = new Set();
   const clubKeys = new Set();
+
   for (const m of paymentMethods) {
+    if (m.method_type === 'club_membership' && m.club_id) {
+      membershipClubIds.add(m.club_id);
+    } else if (m.method_type === 'credit_card' && m.club_id) {
+      linkedCardClubIds.add(m.club_id);
+    }
+
     if (m.club_key) clubKeys.add(String(m.club_key).toLowerCase());
     if (m.issuer_club_key) clubKeys.add(String(m.issuer_club_key).toLowerCase());
   }
 
   return {
     clubs: globalClubs,
+    clubIds: Array.from(membershipClubIds),
+    linkedCardClubIds: Array.from(linkedCardClubIds),
     clubKeys: Array.from(clubKeys),
     paymentMethods,
   };
+}
+
+export async function setUserClubMembership(clubId, isSelected) {
+  const { data: authData } = await supabase.auth.getUser();
+  const userId = authData?.user?.id;
+  if (!userId) {
+    throw new Error('משתמש לא מחובר');
+  }
+  if (!clubId) {
+    throw new Error('מזהה מועדון חסר');
+  }
+
+  if (isSelected) {
+    const { data: existing, error: checkErr } = await supabase
+      .from('user_payment_methods')
+      .select('id')
+      .eq('user_id', userId)
+      .eq('method_type', 'club_membership')
+      .eq('club_id', clubId)
+      .maybeSingle();
+
+    if (checkErr) throw checkErr;
+    if (existing) return existing;
+
+    const clubs = await fetchAllGlobalClubs();
+    const clubMeta = clubs.find((c) => String(c.id) === String(clubId));
+
+    const { data, error } = await supabase
+      .from('user_payment_methods')
+      .insert({
+        user_id: userId,
+        method_type: 'club_membership',
+        club_id: clubId,
+        issuer_club_id: null,
+        last_4_digits: null,
+        card_nickname: clubMeta?.display_name || null,
+      })
+      .select(PAYMENT_METHOD_SELECT)
+      .single();
+
+    if (error && error.code !== '23505') throw error;
+    cachedChainsByKey.clear();
+    return formatPaymentMethod(data);
+  }
+
+  const { error } = await supabase
+    .from('user_payment_methods')
+    .delete()
+    .eq('user_id', userId)
+    .eq('method_type', 'club_membership')
+    .eq('club_id', clubId);
+
+  if (error) throw error;
+  cachedChainsByKey.clear();
+  return null;
 }
 
 export async function addUserPaymentMethod(payload) {
@@ -164,19 +265,33 @@ export async function addUserPaymentMethod(payload) {
     throw new Error('משתמש לא מחובר');
   }
 
+  const methodType = payload.method_type || 'credit_card';
+  const issuerClubId = payload.issuer_club_id ?? null;
+  const clubId = payload.club_id ?? null;
+  const cleanLast4 = payload.last_4_digits
+    ? String(payload.last_4_digits).replace(/\D/g, '').slice(-4)
+    : null;
+  const rawNickname = typeof payload.card_nickname === 'string' ? payload.card_nickname.trim() : '';
+
+  let nickname = rawNickname || null;
+  if (!nickname && methodType === 'credit_card') {
+    const clubs = await fetchAllGlobalClubs();
+    nickname = buildDefaultCardNickname(clubs, issuerClubId, clubId);
+  }
+
   const rowToInsert = {
     user_id: userId,
-    method_type: payload.method_type,
-    club_id: payload.club_id ?? null,
-    issuer_club_id: payload.issuer_club_id ?? null,
-    last_4_digits: payload.last_4_digits ?? null,
-    card_nickname: payload.card_nickname ?? null,
+    method_type: methodType,
+    club_id: clubId,
+    issuer_club_id: issuerClubId,
+    last_4_digits: cleanLast4 || null,
+    card_nickname: nickname,
   };
 
   const { data, error } = await supabase
     .from('user_payment_methods')
     .insert(rowToInsert)
-    .select()
+    .select(PAYMENT_METHOD_SELECT)
     .single();
 
   if (error) {
@@ -187,48 +302,120 @@ export async function addUserPaymentMethod(payload) {
   }
 
   cachedChainsByKey.clear();
-  return data;
+  return formatPaymentMethod(data);
+}
+
+export async function updateUserPaymentMethod(methodId, payload) {
+  const { data: authData } = await supabase.auth.getUser();
+  const userId = authData?.user?.id;
+  if (!userId) {
+    throw new Error('משתמש לא מחובר');
+  }
+  if (!methodId) {
+    throw new Error('מזהה כרטיס חסר');
+  }
+
+  const issuerClubId = payload.issuer_club_id ?? null;
+  const clubId = payload.club_id ?? null;
+  const cleanLast4 = payload.last_4_digits
+    ? String(payload.last_4_digits).replace(/\D/g, '').slice(-4)
+    : null;
+  const rawNickname = typeof payload.card_nickname === 'string' ? payload.card_nickname.trim() : '';
+
+  let nickname = rawNickname || null;
+  if (!nickname) {
+    const clubs = await fetchAllGlobalClubs();
+    nickname = buildDefaultCardNickname(clubs, issuerClubId, clubId);
+  }
+
+  const { data, error } = await supabase
+    .from('user_payment_methods')
+    .update({
+      issuer_club_id: issuerClubId,
+      club_id: clubId,
+      last_4_digits: cleanLast4 || null,
+      card_nickname: nickname,
+    })
+    .eq('id', methodId)
+    .eq('user_id', userId)
+    .select(PAYMENT_METHOD_SELECT)
+    .single();
+
+  if (error) {
+    if (error.code === '23505') {
+      throw new Error('כרטיס עם פרטים זהים כבר קיים בחשבון.');
+    }
+    throw error;
+  }
+
+  cachedChainsByKey.clear();
+  return formatPaymentMethod(data);
+}
+
+export async function removeUserPaymentMethod(methodId) {
+  const { data: authData } = await supabase.auth.getUser();
+  const userId = authData?.user?.id;
+  if (!userId) {
+    throw new Error('משתמש לא מחובר');
+  }
+  if (!methodId) return;
+
+  const { error } = await supabase
+    .from('user_payment_methods')
+    .delete()
+    .eq('id', methodId)
+    .eq('user_id', userId);
+
+  if (error) throw error;
+  cachedChainsByKey.clear();
 }
 
 export function matchEligiblePaymentMethods(benefit, paymentMethods = []) {
   const benefitKey = String(benefit?.club_source || '').trim().toLowerCase();
+  if (!benefitKey) return [];
   const expandedBenefitKeys = new Set(expandClubSourceKeys([benefitKey]));
 
   const scored = [];
   for (const pm of paymentMethods || []) {
-    const pmClubKey = String(pm.club_key || '').trim().toLowerCase();
-    const pmIssuerKey = String(pm.issuer_club_key || '').trim().toLowerCase();
+    const normalized = pm.displayLabel ? pm : formatPaymentMethod(pm);
+    if (!normalized) continue;
 
-    const matchesClub = pmClubKey && expandedBenefitKeys.has(pmClubKey);
-    const matchesIssuer = pmIssuerKey && expandedBenefitKeys.has(pmIssuerKey);
+    const pmClubKey = String(normalized.club_key || '').trim().toLowerCase();
+    const pmIssuerKey = String(normalized.issuer_club_key || '').trim().toLowerCase();
+
+    const matchesClub = Boolean(pmClubKey && expandedBenefitKeys.has(pmClubKey));
+    const matchesIssuer = Boolean(pmIssuerKey && expandedBenefitKeys.has(pmIssuerKey));
 
     if (!matchesClub && !matchesIssuer) continue;
 
     let score = 0;
     let matchKind = 'club_membership';
+    let matchReason = 'membership';
 
-    if (pm.method_type === 'credit_card') {
-      matchKind = 'club_credit_card';
-      score += matchesClub ? 35 : 25;
-    } else if (pm.method_type === 'club_membership' && matchesClub) {
+    if (normalized.method_type === 'credit_card') {
+      if (matchesClub) {
+        matchKind = 'club_credit_card';
+        matchReason = 'linked_club';
+        score = 40;
+      } else {
+        matchKind = 'issuer_credit_card';
+        matchReason = 'issuer';
+        score = 25;
+      }
+      if (normalized.last_4_digits) score += 2;
+      if (normalized.card_nickname) score += 1;
+    } else if (normalized.method_type === 'club_membership' && matchesClub) {
       matchKind = 'club_membership';
-      score += 10;
+      matchReason = 'membership';
+      score = 10;
+    } else {
+      continue;
     }
 
-    const baseLabel =
-      pm.card_nickname ||
-      pm.club_display_name ||
-      pm.issuer_club_display_name ||
-      (pm.method_type === 'credit_card' ? 'כרטיס אשראי של המועדון' : 'חברות מועדון');
-
-    const displayLabel = pm.last_4_digits
-      ? `${baseLabel} (${pm.last_4_digits})`
-      : baseLabel;
-
     scored.push({
-      ...pm,
+      ...normalized,
       matchKind,
-      displayLabel,
+      matchReason,
       _score: score,
     });
   }
@@ -308,35 +495,64 @@ export async function findWalletPaymentBenefits(storeName, activeClubKeys = null
   const keysToUse = expandClubSourceKeys(baseKeys);
   if (!keysToUse || keysToUse.length === 0) return [];
 
-  const { data, error } = await supabase
-    .from('club_benefits')
-    .select('*')
-    .eq('is_active', true)
-    .eq('benefit_type', 'wallet')
-    .in('club_source', keysToUse)
-    .or(`supplier_name.ilike.%${cleanStore}%,title.ilike.%${cleanStore}%,search_keywords.ilike.%${cleanStore}%`)
-    .limit(60);
+  const [globalClubs, benefitsRes] = await Promise.all([
+    fetchAllGlobalClubs(),
+    supabase
+      .from('club_benefits')
+      .select('*')
+      .eq('is_active', true)
+      .eq('benefit_type', 'wallet')
+      .in('club_source', keysToUse)
+      .or(`supplier_name.ilike.%${cleanStore}%,title.ilike.%${cleanStore}%,search_keywords.ilike.%${cleanStore}%`)
+      .limit(60),
+  ]);
 
+  const { data, error } = benefitsRes;
   if (error || !Array.isArray(data)) {
     if (error) console.warn('[clubBenefits] findWalletPaymentBenefits error:', error.message);
     return [];
   }
 
+  const issuerTerms = [];
+  for (const club of globalClubs || []) {
+    if (club.club_type !== 'credit_card') continue;
+    if (club.club_key) issuerTerms.push(String(club.club_key).toLowerCase());
+    if (club.display_name) {
+      const cleanName = String(club.display_name)
+        .replace(/\([^)]*\)/g, ' ')
+        .trim()
+        .toLowerCase();
+      if (cleanName.length >= 2) issuerTerms.push(cleanName);
+    }
+  }
+
   return data.map((benefit) => {
-    const eligibleCards = matchEligiblePaymentMethods(benefit, paymentMethods);
-    const bestCard = eligibleCards[0] || null;
+    const combinedText = `${benefit.title || ''} ${benefit.short_description || ''} ${benefit.description || ''} ${benefit.terms_of_use || ''}`.toLowerCase();
+    const isBillingTimeDiscount = /במעמד\s*החיוב|מעמד\s*החיוב/.test(combinedText);
+    const mentionsIssuer = issuerTerms.some((term) => combinedText.includes(term));
     const isCardSpecificBenefit =
-      /כרטיס\s*(אשראי)?|ויזה|מאסטרקארד|ישראכרט|כאל|מקס/i.test(
-        `${benefit.title || ''} ${benefit.description || ''} ${benefit.terms_of_use || ''}`
-      );
+      isBillingTimeDiscount || mentionsIssuer || /כרטיס\s*אשראי/.test(combinedText);
+
+    const eligibleMatches = matchEligiblePaymentMethods(benefit, paymentMethods);
+    const eligibleCards = eligibleMatches.filter((m) => m.method_type === 'credit_card');
+    const eligibleMemberships = eligibleMatches.filter((m) => m.method_type === 'club_membership');
+    const bestCreditCard = eligibleCards[0] || null;
 
     return {
       ...benefit,
+      paymentMode: isBillingTimeDiscount ? 'billing_discount' : 'wallet_reload',
+      requiresLinkedCard: isBillingTimeDiscount || mentionsIssuer,
       benefitOriginType: isCardSpecificBenefit ? 'club_credit_card' : 'club_membership',
+      eligibleMatches,
       eligibleCards,
-      recommendedPaymentMethodId: bestCard?.id || null,
-      recommendedCardLabel: bestCard?.displayLabel || null,
-      recommendedCardKind: bestCard?.matchKind || null,
+      eligibleMemberships,
+      recommendedPaymentMethodId: bestCreditCard?.id || null,
+      recommendedCardLabel: bestCreditCard?.displayLabel || null,
+      recommendedCardKind: bestCreditCard
+        ? bestCreditCard.matchKind
+        : eligibleMemberships.length > 0
+          ? 'club_membership'
+          : null,
     };
   });
 }

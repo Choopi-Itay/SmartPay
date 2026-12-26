@@ -88,7 +88,7 @@ export default function CheckoutScreen({
         map[c.club_key] = c.display_name;
       }
       const keys = selected.clubKeys || [];
-      const methods = userPaymentMethods?.length > 0 ? userPaymentMethods : (selected.paymentMethods || []);
+      const methods = selected.paymentMethods || [];
 
       setClubsDisplayMap(map);
       setActiveClubKeys(keys);
@@ -572,13 +572,19 @@ export default function CheckoutScreen({
             <View key={benefit.id} style={styles.clubBenefitItem}>
               <View style={styles.clubItemTopRow}>
                 <Text style={styles.clubBenefitName}>{benefit.title}</Text>
-                <View style={styles.discountBadge}>
-                  <Text style={styles.discountBadgeText}>{benefit.discount_percent}% הנחה</Text>
-                </View>
+                {Number(benefit.discount_percent || 0) > 0 && (
+                  <View style={styles.discountBadge}>
+                    <Text style={styles.discountBadgeText}>{benefit.discount_percent}% הנחה</Text>
+                  </View>
+                )}
               </View>
               <Text style={styles.clubWalletSub}>
                 {clubsDisplayMap[benefit.club_source] || benefit.wallet_name}
-                {benefit.recommendedCardLabel ? ` • כרטיס: ${benefit.recommendedCardLabel}` : ''}
+                {benefit.recommendedCardLabel
+                  ? ` • כרטיס: ${benefit.recommendedCardLabel}`
+                  : benefit.requiresLinkedCard
+                    ? ' • טרם שויך כרטיס פיזי למועדון'
+                    : ''}
               </Text>
             </View>
           ))}
@@ -699,14 +705,35 @@ export default function CheckoutScreen({
                       </>
                     ) : item.type === 'ClubWallet' ? (
                       <View style={styles.clubActionBox}>
-                        <Text style={styles.clubActionTitle}>
-                          💳 טען ₪{item.amount.toFixed(2)} בארנק ({item.discountPercent}% הנחה)
-                        </Text>
-                        <Text style={styles.clubActionSub}>
-                          תשלום בפועל בכרטיס: ₪{item.actualPay.toFixed(2)}
-                          {item.cardLabel ? ` • באמצעות ${item.cardLabel}` : ''}
-                          {item.redimType ? ` • ${item.redimType}` : ''}
-                        </Text>
+                        {item.paymentMode === 'billing_discount' ? (
+                          <>
+                            <Text style={styles.clubActionTitle}>
+                              {item.cardLabel
+                                ? `💳 שלף ושלם עם ${item.cardLabel} (${item.discountPercent}% במעמד החיוב)`
+                                : `💳 שלם בכרטיס המועדון (${item.discountPercent}% במעמד החיוב)`}
+                            </Text>
+                            <Text style={styles.clubActionSub}>
+                              חיוב משוער אחרי הנחה: ₪{item.actualPay.toFixed(2)}
+                              {item.eligibleCards?.length > 1
+                                ? ` • כרטיסים מתאימים נוספים: ${item.eligibleCards.slice(1).map((c) => c.displayLabel).join(', ')}`
+                                : ''}
+                              {item.missingLinkedCard
+                                ? ' • שייך את הכרטיס בלשונית "ניהול ארנק" לזיהוי מדויק'
+                                : ''}
+                            </Text>
+                          </>
+                        ) : (
+                          <>
+                            <Text style={styles.clubActionTitle}>
+                              💳 טען ₪{item.amount.toFixed(2)} בארנק ({item.discountPercent}% הנחה)
+                            </Text>
+                            <Text style={styles.clubActionSub}>
+                              תשלום בפועל בכרטיס: ₪{item.actualPay.toFixed(2)}
+                              {item.cardLabel ? ` • באמצעות ${item.cardLabel}` : ''}
+                              {item.redimType ? ` • ${item.redimType}` : ''}
+                            </Text>
+                          </>
+                        )}
                       </View>
                     ) : (
                       <TouchableOpacity

@@ -59,6 +59,11 @@ const deduplicateClubWallets = (clubWallets = [], cleanInput = '') => {
 
     if (!grouped.has(compositeKey)) {
       grouped.set(compositeKey, { ...club });
+    } else {
+      const existing = grouped.get(compositeKey);
+      if (!existing.recommendedPaymentMethodId && club.recommendedPaymentMethodId) {
+        grouped.set(compositeKey, { ...club });
+      }
     }
   }
 
@@ -182,15 +187,17 @@ const buildSingleStrategy = ({
       if (useAmount > 0) {
         const savings = useAmount * (discountPct / 100);
         const clubLabel = club.wallet_name || club.club_source || 'מועדון צרכנות';
-        const matchedCard =
-          Array.isArray(club.eligibleCards) && club.eligibleCards.length > 0
-            ? club.eligibleCards[0]
-            : null;
+        const eligibleCreditCards = Array.isArray(club.eligibleCards)
+          ? club.eligibleCards.filter((c) => c.method_type === 'credit_card')
+          : [];
+        const matchedCard = eligibleCreditCards[0] || null;
         const cardDisplay =
           matchedCard?.displayLabel ||
-          matchedCard?.card_nickname ||
           club.recommendedCardLabel ||
           null;
+        const paymentMode = club.paymentMode || 'wallet_reload';
+        const isBillingDiscount = paymentMode === 'billing_discount';
+        const missingLinkedCard = !cardDisplay && Boolean(club.requiresLinkedCard);
 
         plan.push({
           id: `club_${club.id}`,
@@ -201,16 +208,22 @@ const buildSingleStrategy = ({
           discountPercent: discountPct,
           monthlyLimit: limitNum > 0 ? limitNum : null,
           redimType: club.redim_type,
+          paymentMode,
+          missingLinkedCard,
           paymentMethodId: matchedCard?.id || club.recommendedPaymentMethodId || null,
           cardLabel: cardDisplay,
-          eligibleCards: club.eligibleCards || [],
+          eligibleCards: eligibleCreditCards,
           amount: useAmount,
           actualPay: useAmount - savings,
           savings: savings,
           type: 'ClubWallet',
-          action: cardDisplay
-            ? `שלם באמצעות ${cardDisplay} (${clubLabel})`
-            : `טען ארנק ב-${clubLabel}`,
+          action: isBillingDiscount
+            ? (cardDisplay
+                ? `שלם באמצעות ${cardDisplay} (${clubLabel})`
+                : `שלם בכרטיס המועדון (${clubLabel})`)
+            : (cardDisplay
+                ? `טען ארנק ב-${clubLabel} באמצעות ${cardDisplay}`
+                : `טען ארנק ב-${clubLabel}`),
         });
 
         totalSavings += savings;

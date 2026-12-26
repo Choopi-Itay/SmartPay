@@ -62,8 +62,8 @@ export const runInitialClubIngestion = async () => {
   const realDataPayload = {
     clubs: [
       {
-        club_key: 'hitechzone',
-        display_name: 'הייטקזון',
+        club_key: 'htzone',
+        display_name: 'הייטקזון (Hi-Tech Zone)',
         club_type: 'consumer_group',
         rules: [
           { brand_name: 'קסטרו', discount_percentage: 15.00, priority_order: 1, stacks_with_sales: true, special_notes: 'טעינת תו הייטקזון' },

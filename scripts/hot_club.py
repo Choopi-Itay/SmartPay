@@ -334,6 +334,31 @@ def classify_hot_benefit_type(
     return "catalog"
 
 
+def parse_discount_percent(disc_pct_str: str, *fallback_texts: str) -> float | None:
+    """מחלץ אחוז הנחה מספרי תקין בלבד; לא הופך אגורות/שקלים או 'עד X%' לאחוז קבוע."""
+    raw = clean_text(disc_pct_str)
+    if raw:
+        m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*%?", raw)
+        if m:
+            val = float(m.group(1))
+            if 0 < val <= 100:
+                return round(val, 2)
+
+    for text in fallback_texts:
+        t = clean_text(text)
+        if not t:
+            continue
+        if re.search(r"עד\s+\d+(?:\.\d+)?\s*%", t):
+            continue
+        m = re.search(r"(?<!\d)(\d+(?:\.\d+)?)\s*%", t)
+        if m:
+            val = float(m.group(1))
+            if 0 < val <= 100:
+                return round(val, 2)
+
+    return None
+
+
 def map_hot_to_club_benefits(items: list[dict]) -> list[dict]:
     rows = []
     seen_ids = set()
@@ -398,8 +423,13 @@ def map_hot_to_club_benefits(items: list[dict]) -> list[dict]:
             charge_disc=charge_disc,
         )
         is_active = not _is_expired(expiry)
+        parsed_pct = (
+            parse_discount_percent(disc_pct, val_text, small_text)
+            if benefit_type == "wallet"
+            else None
+        )
 
-        rows.append({
+        row = {
             "external_id": ext_id,
             "club_source": CLUB_SOURCE,
             "benefit_type": benefit_type,
@@ -411,7 +441,12 @@ def map_hot_to_club_benefits(items: list[dict]) -> list[dict]:
             "terms_of_use": (" | ".join(terms_parts) if terms_parts else None),
             "search_keywords": (keywords or None),
             "url": (url or None),
-        })
+        }
+        # לא שולחים discount_percent=None כדי לא לדרוס ערך ידני תקין ב-DB בעת upsert
+        if parsed_pct is not None:
+            row["discount_percent"] = parsed_pct
+
+        rows.append(row)
 
     return rows
 
@@ -460,11 +495,21 @@ def sync_hot_to_supabase(items: list[dict], has_errors: bool = False, log=print)
     if not rows:
         raise RuntimeError("לא נמצאו רשומות תקינות של hot לסנכרון")
 
-    for i in range(0, len(rows), DB_BATCH_SIZE):
-        chunk = rows[i:i + DB_BATCH_SIZE]
-        client.table("club_benefits").upsert(chunk, on_conflict="external_id").execute()
-        if (i // DB_BATCH_SIZE + 1) % 25 == 0 or i + DB_BATCH_SIZE >= len(rows):
-            log(f"  [DB] הועלו {min(i + DB_BATCH_SIZE, len(rows))} / {len(rows)} שורות ל-club_benefits...")
+    # מפצלים ל-2 קבוצות כדי ש-PostgREST לא ימלא discount_percent=null עבור שורות שחסר בהן אחוז
+    rows_with_pct = [r for r in rows if "discount_percent" in r]
+    rows_without_pct = [r for r in rows if "discount_percent" not in r]
+    uploaded = 0
+    for group in (rows_with_pct, rows_without_pct):
+        for i in range(0, len(group), DB_BATCH_SIZE):
+            chunk = group[i:i + DB_BATCH_SIZE]
+            client.table("club_benefits").upsert(chunk, on_conflict="external_id").execute()
+            uploaded += len(chunk)
+            if uploaded % 2500 == 0 or uploaded >= len(rows):
+                log(f"  [DB] הועלו {uploaded} / {len(rows)} שורות ל-club_benefits...")
+    log(
+        f"  [DB] פירוט discount_percent: {len(rows_with_pct)} שורות עם אחוז, "
+        f"{len(rows_without_pct)} שורות ללא אחוז (ללא דריסת ערכים קיימים)."
+    )
 
     active_ids = {r["external_id"] for r in rows}
     deactivated = deactivate_stale_hot_benefits(client, active_ids, has_errors, log=log)
